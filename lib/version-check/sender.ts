@@ -1,21 +1,29 @@
 import { logger } from '@/lib/logger';
 import {
-  disabledByEnv, effectiveEndpoint, getCurrentVersion, isStatusStale, loadState, saveState,
+  disabledByEnv, effectiveEndpoint, freshStatus, getCurrentVersion, isStatusStale, loadState, saveState,
+  updateState, withVersionStatus,
 } from './state';
+import { isSharedMode } from '@/lib/shared-store';
 import { fetchStatus } from './fetcher';
 import type { UpdateStatus } from './types';
+import { isNoThirdPartyTrafficOn } from '@/lib/admin/third-party-mode';
+import { delayUntilSlot, jitteredDelay, persistedScheduler } from '@/lib/server/persisted-scheduler';
+import { errorMessage } from '@/lib/error-message';
 
 const HOUR_MS = 60 * 60 * 1000;
 const JITTER_MS = 5 * 60 * 1000;       // ± 5 min, keeps containers from syncing
 const FIRST_DELAY_MS = 30 * 1000;       // first check ~30s after boot
 const FAILURE_BACKOFF_MS = 15 * 60 * 1000; // after a failed fetch, retry in 15 min
 
-let currentTimer: NodeJS.Timeout | null = null;
+const scheduler = persistedScheduler({
+  timerKey: 'bulwark.versionCheck.timer',
+  label: 'version-check',
+  tick: (_slot, generation) => tick(generation),
+  storeSlot: (at) => updateState((state) => { state.nextScheduledAt = at; }),
+});
 
-function jitteredDelay(base: number): number {
-  const j = (Math.random() * 2 - 1) * JITTER_MS;
-  return Math.max(60_000, base + j);
-}
+/** What checkOnce reports while NO_THIRD_PARTY_TRAFFIC is on. */
+export const NO_THIRD_PARTY_ERROR = 'off: no third-party traffic';
 
 export async function checkOnce(opts?: { reason?: string }): Promise<{
   ok: boolean;
@@ -23,6 +31,7 @@ export async function checkOnce(opts?: { reason?: string }): Promise<{
   error?: string;
 }> {
   if (disabledByEnv()) return { ok: false, error: 'disabled by env' };
+  if (await isNoThirdPartyTrafficOn()) return { ok: false, error: NO_THIRD_PARTY_ERROR };
 
   const state = await loadState();
   const endpoint = effectiveEndpoint(state);
@@ -34,13 +43,15 @@ export async function checkOnce(opts?: { reason?: string }): Promise<{
   const now = new Date().toISOString();
   const result = await fetchStatus(endpoint, current);
 
-  const next = await loadState();
-  next.lastCheckedAt = now;
-  if (result.ok) {
-    next.lastSuccessAt = now;
-    next.status = result.status;
-  }
-  await saveState(next);
+  const shared = isSharedMode();
+  await updateState((next) => {
+    next.lastCheckedAt = now;
+    if (result.ok) {
+      next.lastSuccessAt = now;
+      next.status = result.status;
+      if (shared) next.statuses = withVersionStatus(next.statuses, result.status);
+    }
+  });
 
   logger.info('version-check: ran', {
     ok: result.ok,
@@ -52,25 +63,21 @@ export async function checkOnce(opts?: { reason?: string }): Promise<{
   return { ok: false, error: result.error };
 }
 
-async function scheduleNext(delayMs: number): Promise<void> {
-  if (currentTimer) clearTimeout(currentTimer);
-  const at = new Date(Date.now() + delayMs).toISOString();
-  const state = await loadState();
-  state.nextScheduledAt = at;
-  await saveState(state);
-  currentTimer = setTimeout(() => { void tick(); }, delayMs);
-  // Don't keep the process alive just for this.
-  currentTimer.unref?.();
+async function tick(generation: number): Promise<void> {
+  const result = await checkOnce({ reason: 'scheduled' }).catch((err: unknown) => ({
+    ok: false as const, error: errorMessage(err),
+  }));
+  // The scheduler keeps running while third-party traffic is off, so turning
+  // the switch off at runtime resumes the checks; checkOnce skips meanwhile.
+  const skipped = result.error === NO_THIRD_PARTY_ERROR;
+  const delay = result.ok || skipped ? jitteredDelay(HOUR_MS, JITTER_MS) : FAILURE_BACKOFF_MS;
+  await scheduler.schedule(delay, generation);
 }
 
-async function tick(): Promise<void> {
-  const result = await checkOnce({ reason: 'scheduled' });
-  const delay = result.ok ? jitteredDelay(HOUR_MS) : FAILURE_BACKOFF_MS;
-  await scheduleNext(delay);
-}
-
-// Idempotent - safe to call from instrumentation hot-reload in dev.
+// Run by the scheduler leader (lib/scheduler-leader.ts). Idempotent - safe
+// to call from instrumentation hot-reload in dev.
 export async function startScheduler(): Promise<void> {
+  const generation = scheduler.generation();
   if (disabledByEnv()) {
     logger.info('version-check: scheduler not started (disabled by env)');
     return;
@@ -84,8 +91,12 @@ export async function startScheduler(): Promise<void> {
   // version we no longer run, and its schedule would keep that stale answer
   // (e.g. "update available" for the version we just upgraded from) on screen
   // for up to an hour. Drop it and check promptly instead (#913).
-  const stale = isStatusStale(state.status);
-  if (stale) {
+  // With a shared store, replicas on another version may still be serving
+  // that status: keep it, and only check promptly when there is none for
+  // this version yet.
+  const shared = isSharedMode();
+  const stale = shared ? !freshStatus(state) && state.status !== null : isStatusStale(state.status);
+  if (stale && !shared) {
     logger.info('version-check: discarding status from a previous version', {
       cached: state.status?.current ?? null,
       running: getCurrentVersion(),
@@ -96,18 +107,12 @@ export async function startScheduler(): Promise<void> {
   }
 
   // If a previous schedule was still in the future, honor it (don't blast on
-  // every restart). Cap at one hour so a wildly-in-the-future timestamp can't
-  // permanently silence the check.
-  let delay = FIRST_DELAY_MS;
-  if (!stale && state.nextScheduledAt) {
-    const remaining = new Date(state.nextScheduledAt).getTime() - Date.now();
-    if (remaining > 0) delay = Math.min(remaining, HOUR_MS + JITTER_MS);
-  }
-  await scheduleNext(delay);
+  // every restart).
+  const delay = delayUntilSlot(stale ? null : state.nextScheduledAt, FIRST_DELAY_MS, HOUR_MS + JITTER_MS);
+  await scheduler.schedule(delay, generation);
   logger.info('version-check: scheduler started', { nextInMs: delay });
 }
 
 export async function stopScheduler(): Promise<void> {
-  if (currentTimer) clearTimeout(currentTimer);
-  currentTimer = null;
+  scheduler.stop();
 }

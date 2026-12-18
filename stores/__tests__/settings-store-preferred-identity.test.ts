@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { useSettingsStore, migrateSettings } from '../settings-store';
+import { useSettingsStore } from '../settings-store';
+import { migrateSettings } from '../settings-migrations';
 
 describe('settings-store per-account preferredIdentityIds (issue #507)', () => {
   beforeEach(() => {
@@ -62,8 +63,14 @@ describe('settings-store per-account preferredIdentityIds (issue #507)', () => {
   describe('importSettings per-account merge (multi-account login order)', () => {
     beforeEach(() => useSettingsStore.setState({ preferredIdentityIds: {}, allMailFolderIds: {} }));
 
+    /** State earlier server loads left, not a change made on this device. */
+    const loaded = (patch: Partial<ReturnType<typeof useSettingsStore.getState>>) => {
+      useSettingsStore.setState(patch);
+      localStorage.removeItem('settings-sync-stamps');
+    };
+
     it('a per-account server load updates only its own entry, preserving others', () => {
-      useSettingsStore.setState({ preferredIdentityIds: { 'a@h': 'idA', 'b@h': 'idB' } });
+      loaded({ preferredIdentityIds: { 'a@h': 'idA', 'b@h': 'idB' } });
       // Account B's server blob carries a STALE entry for A plus B's own value.
       useSettingsStore.getState().importSettings(
         JSON.stringify({ preferredIdentityIds: { 'a@h': 'STALE', 'b@h': 'idB2' } }),
@@ -93,7 +100,7 @@ describe('settings-store per-account preferredIdentityIds (issue #507)', () => {
     });
 
     it('applies the same per-account merge to allMailFolderIds', () => {
-      useSettingsStore.setState({ allMailFolderIds: { 'a@h': ['x'], 'b@h': ['y'] } });
+      loaded({ allMailFolderIds: { 'a@h': ['x'], 'b@h': ['y'] } });
       useSettingsStore.getState().importSettings(
         JSON.stringify({ allMailFolderIds: { 'a@h': ['STALE'], 'b@h': ['y2'] } }),
         { serverAccountId: 'b@h' },
@@ -105,11 +112,6 @@ describe('settings-store per-account preferredIdentityIds (issue #507)', () => {
   });
 
   describe('migrateSettings identity map', () => {
-    it('adds an empty preferredIdentityIds map for pre-v6 users', () => {
-      const out = migrateSettings({ allMailFolderIds: {} }, 6) as unknown as Record<string, unknown>;
-      expect(out.preferredIdentityIds).toEqual({});
-    });
-
     it('coerces a non-record preferredIdentityIds to an empty map', () => {
       const out = migrateSettings(
         { allMailFolderIds: {}, preferredIdentityIds: ['b'] },

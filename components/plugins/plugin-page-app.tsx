@@ -3,16 +3,20 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useTranslations } from "next-intl";
 import { Link } from "@/i18n/navigation";
-import { Loader2, Puzzle } from "@/components/icons";
-import { useAuthStore, redirectToLogin, saveRedirectAfterLogin } from "@/stores/auth-store";
+import { Puzzle } from "@/components/icons";
+import { useAuthStore } from "@/stores/auth-store";
+import { redirectToLogin, saveRedirectAfterLogin } from "@/stores/auth/login-redirect";
 import { useEmailStore } from "@/stores/email-store";
 import { usePluginStore } from "@/stores/plugin-store";
 import { NavigationRail } from "@/components/layout/navigation-rail";
+import { PhoneAppHeader } from "@/components/layout/phone-header-actions";
 import { SidebarAppsModal } from "@/components/layout/sidebar-apps-modal";
 import { InlineAppView } from "@/components/layout/inline-app-view";
 import { MvTopBar } from "@/components/layout/mv-top-bar";
+import { MvSidePanel } from "@/components/layout/mv-side-panel";
 import { AppTopBannerSlot } from "@/components/plugins/app-top-banner-slot";
 import { PluginIframeSlot } from "@/components/plugins/plugin-iframe-slot";
+import { PluginSidePanel } from "@/components/plugins/plugin-side-panels";
 import { useSidebarApps } from "@/hooks/use-sidebar-apps";
 import { useIsEmbedded } from "@/hooks/use-is-embedded";
 import { useIsMobile } from "@/hooks/use-media-query";
@@ -20,7 +24,9 @@ import { useMountainViewShell } from "@/hooks/use-mountain-view-shell";
 import { useDocumentTitle } from "@/hooks/use-document-title";
 import { findPage, subscribePages } from "@/lib/plugin-sandbox/pages";
 import { offersForSlot, subscribe as subscribeSlots } from "@/lib/plugin-sandbox/registry";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
+import { PluginPageSkeleton, PluginPageSkeletonBody } from "@/components/boot-skeleton/plugin-page-skeleton";
+import { useSkeletonLabels } from "@/components/boot-skeleton/use-skeleton-labels";
 
 export interface PluginPageAppProps {
   /** Path segments after `/apps`: `[pluginId, pageId, ...subPath]`. */
@@ -35,6 +41,7 @@ export interface PluginPageAppProps {
  */
 export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
   const t = useTranslations("plugin_pages");
+  const skeleton = useSkeletonLabels();
   const [pluginId = "", pageId = "", ...rest] = linkSegments;
   const subPath = rest.join("/");
 
@@ -43,7 +50,7 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
     () => useAuthStore.getState().isAuthenticated && !!useAuthStore.getState().client,
   );
   const { quota, isPushConnected } = useEmailStore();
-  const { showAppsModal, inlineApp, loadedApps, handleManageApps, handleInlineApp, closeInlineApp, closeAppsModal } = useSidebarApps();
+  const { showAppsModal, inlineApp, handleManageApps, handleInlineApp, closeInlineApp, closeAppsModal } = useSidebarApps();
   const isMobile = useIsMobile();
   const isEmbedded = useIsEmbedded();
   const mvShell = useMountainViewShell(isEmbedded);
@@ -57,6 +64,11 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
   const offersPage = useSyncExternalStore(
     subscribeSlots,
     () => offersForSlot("app-page").some((o) => o.pluginId === pluginId),
+    () => false,
+  );
+  const fillsPage = useSyncExternalStore(
+    subscribeSlots,
+    () => offersForSlot("app-page").some((o) => o.pluginId === pluginId && o.fill),
     () => false,
   );
   useDocumentTitle(page?.title ?? null);
@@ -85,20 +97,27 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
 
   const extraProps = useMemo(() => ({ pageId, path: subPath }), [pageId, subPath]);
 
-  if (!isAuthenticated) return null;
+  // Until the session is restored: the page skeleton the server drew.
+  if (!isAuthenticated) {
+    return isEmbedded
+      ? <PluginPageSkeletonBody embedded />
+      : <PluginPageSkeleton label={skeleton.label} labels={skeleton.labels} />;
+  }
 
   const available = !!page && offersPage;
   let content: React.ReactNode;
   if (available) {
     content = (
-      <div className="flex-1 min-h-0 overflow-y-auto" data-plugin-page={`${pluginId}/${pageId}`}>
-        <PluginIframeSlot key={`${pluginId}/${pageId}`} pluginId={pluginId} slot="app-page" extraProps={extraProps} />
+      <div className={cn("flex-1 min-h-0", fillsPage ? "flex flex-col overflow-hidden" : "overflow-y-auto")} data-plugin-page={`${pluginId}/${pageId}`}>
+        <PluginIframeSlot key={`${pluginId}/${pageId}`} pluginId={pluginId} slot="app-page" extraProps={extraProps} fill={fillsPage} />
       </div>
     );
   } else if (!pluginsReady) {
+    // The plugins are starting: the same empty area the page skeleton drew,
+    // so nothing moves before the page (or the "not available" note) arrives.
     content = (
-      <div className="flex flex-1 items-center justify-center">
-        <Loader2 className="w-6 h-6 text-muted-foreground animate-spin" aria-label={t("loading")} />
+      <div className="flex flex-1 min-h-0" role="status" data-plugin-page-loading="">
+        <span className="sr-only">{t("loading")}</span>
       </div>
     );
   } else {
@@ -117,7 +136,7 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
   }
 
   return (
-    <div className={cn("flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]", mvShell ? "bg-[var(--mv-canvas)]" : "bg-background", isEmbedded ? "h-full" : "h-dvh")}>
+    <div className={cn("flex flex-col overflow-hidden pt-[var(--app-top-inset)]", mvShell ? "bg-[var(--mv-canvas)]" : "bg-background", isEmbedded ? "h-full" : "h-dvh")}>
       <AppTopBannerSlot />
       {mvShell && (
         <MvTopBar
@@ -128,7 +147,8 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
           activeAppId={inlineApp?.id ?? null}
         />
       )}
-      <div data-mv-card={mvShell ? "" : undefined} className={cn("flex flex-1 min-h-0 overflow-hidden", mvShell && "mb-4 mx-4")}>
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <div data-mv-card={mvShell ? "" : undefined} className={cn("flex flex-1 min-w-0 min-h-0 overflow-hidden", mvShell && "mb-4 mx-4")}>
         {!isMobile && !isEmbedded && !mvShell && (
           <div className="w-14 bg-secondary flex flex-col flex-shrink-0" style={{ borderRight: "1px solid rgba(128, 128, 128, 0.3)" }}>
             <NavigationRail
@@ -144,7 +164,16 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
           </div>
         )}
         <div className="flex flex-col flex-1 min-w-0">
-          {inlineApp && <InlineAppView apps={loadedApps} activeAppId={inlineApp.id} onClose={closeInlineApp} />}
+          {!isEmbedded && <PhoneAppHeader title={page?.title ?? ""} below="md" />}
+          {/* The window's controls sit over the top end of the page where it
+              has them (desktop app, installed app): this row, there only, holds
+              them, so the plugin's frame starts below them, as Settings does. */}
+          {!isEmbedded && !isMobile && !mvShell && !inlineApp && (
+            <div data-window-only="" data-plugin-page-row="" aria-hidden="true" className="h-14 box-content shrink-0 items-center border-b border-border px-6 text-sm font-semibold">
+              <span className="truncate">{page?.title ?? ""}</span>
+            </div>
+          )}
+          {inlineApp && <InlineAppView app={inlineApp} onClose={closeInlineApp} />}
           <div className={cn("flex flex-col flex-1 min-h-0", inlineApp && "hidden")}>
             {content}
           </div>
@@ -158,6 +187,13 @@ export function PluginPageApp({ linkSegments = [] }: PluginPageAppProps) {
             />
           )}
         </div>
+      </div>
+      {/* The plugins' panels beside the page (the side-panel slot), as
+          beside the mail: the page narrows by the panel's width. One open
+          state with the mail's, and api.ui.openPanel('side-panel') answered
+          here too. */}
+      {mvShell && !inlineApp && <MvSidePanel pluginsOnly />}
+      {!mvShell && !isMobile && !isEmbedded && !inlineApp && <PluginSidePanel />}
       </div>
       <SidebarAppsModal isOpen={showAppsModal} onClose={closeAppsModal} />
     </div>

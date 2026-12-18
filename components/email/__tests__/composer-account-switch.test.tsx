@@ -143,6 +143,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -168,13 +169,13 @@ vi.mock('@/lib/plugin-hooks', () => ({
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
 }));
@@ -233,9 +234,8 @@ describe('composer across an account switch', () => {
     useAuthStore.setState({ client: clientB as never, activeAccountId: 'acct-B' as never });
     view.rerender(<EmailComposer {...props} />);
 
+    // Closing saves the draft; no question unless the save fails.
     act(() => requestCloseRef.current!(vi.fn()));
-    const dialog = await screen.findByRole('alertdialog');
-    fireEvent.click(within(dialog).getByText('save'));
 
     await waitFor(() => expect(clientA.createDraft).toHaveBeenCalled());
     expect(clientB.createDraft).not.toHaveBeenCalled();

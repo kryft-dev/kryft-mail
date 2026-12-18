@@ -69,18 +69,22 @@ describe('task-detail-section', () => {
 describe('task-list-actions', () => {
   const toolbar = {
     filter: 'all' as const,
-    showCompleted: false,
     onFilterChange: vi.fn(),
-    onShowCompletedChange: vi.fn(),
-    onCreateTask: vi.fn(),
   };
 
-  it('puts plugin buttons after the create button and sends the listed task ids', async () => {
+  // The sidebar's "+", the bar's create button or the phone's floating "+"
+  // makes a task; a third one here sat right above "Add a task…".
+  it('has no create button of its own', () => {
+    render(<TaskToolbar {...toolbar} taskIds={[]} />);
+    expect(screen.queryByText('tasks.create')).toBeNull();
+  });
+
+  it('puts plugin buttons after the filters and sends the listed task ids', async () => {
     act(() => setPluginActions('pm', 'Planner', 'task-list-actions', [{ id: 'plan', label: 'Plan my day' }]));
     render(<TaskToolbar {...toolbar} taskIds={['t2', 't1']} />);
 
     const button = screen.getByRole('button', { name: 'Plan my day' });
-    expect(screen.getByText('tasks.create').compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText('tasks.filter_overdue').compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     await act(async () => { fireEvent.click(button); });
     expect(dispatch).toHaveBeenCalledWith('pm', 'task-list-actions', 'plan', { taskIds: ['t2', 't1'] });
@@ -104,7 +108,9 @@ describe('task-list-actions', () => {
       makeTask('other-cal', { calendarIds: { 'cal-2': true } }),
       makeTask('soon', { due: '2030-01-01' }),
     ];
-    expect(filterTasksForList(tasks, ['cal-1'], 'all', false).map((t) => t.id)).toEqual(['soon', 'later']);
-    expect(filterTasksForList(tasks, ['cal-1'], 'all', true).map((t) => t.id)).toEqual(['soon', 'later', 'done']);
+    // All is all of them: completed ones too, at the end.
+    // The second argument names the task lists the user unticked (pim-1).
+    expect(filterTasksForList(tasks, ['cal-2'], 'all').map((t) => t.id)).toEqual(['soon', 'later', 'done']);
+    expect(filterTasksForList(tasks, ['cal-2'], 'pending').map((t) => t.id)).toEqual(['soon', 'later']);
   });
 });

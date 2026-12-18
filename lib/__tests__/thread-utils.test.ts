@@ -3,13 +3,12 @@ import {
   groupEmailsByThread,
   sortThreadGroups,
   getThreadParticipants,
-  mergeThreadEmails,
   getEmailTagId,
   getEmailTagIds,
-  getThreadTagId,
   getThreadTagIds,
   threadKeyFor,
   threadIdFromKey,
+  starToggleTargets,
 } from '../thread-utils';
 import type { Email, ThreadGroup } from '../jmap/types';
 
@@ -206,6 +205,48 @@ describe('sortThreadGroups', () => {
     ];
     expect(groupEmailsByThread(emails)[0].hasPinned).toBe(true);
   });
+
+  it('keeps the fetched order of a sender order, as Stalwart 1.0 collates it', () => {
+    // The server's byte order puts "zoe" before "émile" and the message
+    // without a sender last; a localeCompare re-sort would swap the first two.
+    const fetched = [
+      makeEmail({ id: 'z', threadId: 'tz', from: [{ name: 'Zoe', email: 'zoe@example.org' }] }),
+      makeEmail({ id: 'e1', threadId: 'te', from: [{ name: 'Émile', email: 'emile@example.org' }] }),
+      makeEmail({ id: 'n', threadId: 'tn', from: [] }),
+      makeEmail({ id: 'e2', threadId: 'te', from: [{ name: 'Émile', email: 'emile@example.org' }], receivedAt: '2024-02-01T00:00:00Z' }),
+    ];
+    const order = [{ criterion: 'from' as const, direction: 'asc' as const }];
+    expect(sortThreadGroups(groupEmailsByThread(fetched), order, { keepServerTextOrder: true }).map(g => g.threadId))
+      .toEqual(['tz', 'te', 'tn']);
+  });
+
+  it('still lifts pinned threads above a subject order on Stalwart 1.0, and otherwise keeps the fetched order', () => {
+    // Same subject everywhere: a client re-sort would fall back to newest first.
+    const groups = [
+      makeGroup('first', '2024-01-01T00:00:00Z'),
+      makeGroup('second', '2024-06-01T00:00:00Z'),
+      makeGroup('pinned', '2024-03-01T00:00:00Z', true),
+    ];
+    const sorted = sortThreadGroups(groups, [{ criterion: 'subject', direction: 'asc' }], { keepServerTextOrder: true });
+    expect(sorted.map(g => g.threadId)).toEqual(['pinned', 'first', 'second']);
+  });
+
+  it('re-sorts a sender order case-insensitively on Stalwart 0.16, the empty sender last', () => {
+    // 0.16 pages come in raw byte order, capitals first; the loaded pages are
+    // sorted as one list, as before 1.0.
+    const fetched = [
+      makeEmail({ id: 'a', threadId: 'ta', from: [{ name: 'Adam', email: 'adam@x.test' }] }),
+      makeEmail({ id: 'c', threadId: 'tc', from: [{ name: 'Carla', email: 'carla@x.test' }] }),
+      makeEmail({ id: 'n', threadId: 'tn', from: [] }),
+      makeEmail({ id: 'b', threadId: 'tb', from: [{ name: 'bea', email: 'bea@x.test' }] }),
+      makeEmail({ id: 'd', threadId: 'td', from: [{ name: 'dave', email: 'dave@x.test' }] }),
+    ];
+    const order = [{ criterion: 'from' as const, direction: 'asc' as const }];
+    expect(sortThreadGroups(groupEmailsByThread(fetched), order).map(g => g.threadId))
+      .toEqual(['ta', 'tb', 'tc', 'td', 'tn']);
+    expect(sortThreadGroups(groupEmailsByThread(fetched), [{ criterion: 'from', direction: 'desc' }]).map(g => g.threadId))
+      .toEqual(['td', 'tc', 'tb', 'ta', 'tn']);
+  });
 });
 
 describe('getThreadParticipants', () => {
@@ -232,67 +273,6 @@ describe('getThreadParticipants', () => {
       makeEmail({ from: [{ name: '', email: 'charlie@example.com' }] }),
     ];
     expect(getThreadParticipants(emails)).toEqual(['charlie']);
-  });
-});
-
-describe('mergeThreadEmails', () => {
-  it('merges new emails without duplicating existing ones', () => {
-    const existing: ThreadGroup = {
-      threadId: 'thread-1',
-      threadKey: 'thread-1',
-      emails: [
-        makeEmail({ id: 'e1', receivedAt: '2024-01-10T00:00:00Z' }),
-        makeEmail({ id: 'e2', receivedAt: '2024-01-09T00:00:00Z' }),
-      ],
-      latestEmail: makeEmail({ id: 'e1', receivedAt: '2024-01-10T00:00:00Z' }),
-      participantNames: ['Alice'],
-      hasUnread: false,
-      hasStarred: false,
-      hasPinned: false,
-      hasAttachment: false,
-      hasAnswered: false,
-      hasForwarded: false,
-      emailCount: 2,
-    };
-    const fetched = [
-      makeEmail({ id: 'e2', receivedAt: '2024-01-09T00:00:00Z' }),
-      makeEmail({ id: 'e3', receivedAt: '2024-01-11T00:00:00Z', from: [{ name: 'Bob', email: 'bob@example.com' }] }),
-    ];
-    const merged = mergeThreadEmails(existing, fetched);
-    expect(merged.emailCount).toBe(3);
-    expect(merged.emails.map(e => e.id)).toEqual(['e3', 'e1', 'e2']);
-  });
-
-  it('updates thread metadata after merge', () => {
-    const existing: ThreadGroup = {
-      threadId: 'thread-1',
-      threadKey: 'thread-1',
-      emails: [makeEmail({ id: 'e1', keywords: { $seen: true }, hasAttachment: false })],
-      latestEmail: makeEmail({ id: 'e1' }),
-      participantNames: ['Alice'],
-      hasUnread: false,
-      hasStarred: false,
-      hasPinned: false,
-      hasAttachment: false,
-      hasAnswered: false,
-      hasForwarded: false,
-      emailCount: 1,
-    };
-    const fetched = [
-      makeEmail({
-        id: 'e2',
-        receivedAt: '2024-06-01T00:00:00Z',
-        keywords: { $flagged: true },
-        hasAttachment: true,
-        from: [{ name: 'Bob', email: 'bob@example.com' }],
-      }),
-    ];
-    const merged = mergeThreadEmails(existing, fetched);
-    expect(merged.latestEmail.id).toBe('e2');
-    expect(merged.hasUnread).toBe(true);
-    expect(merged.hasStarred).toBe(true);
-    expect(merged.hasAttachment).toBe(true);
-    expect(merged.participantNames).toContain('Bob');
   });
 });
 
@@ -351,44 +331,6 @@ describe('getEmailTagId', () => {
 
   it('returns null for empty keywords object', () => {
     expect(getEmailTagId({})).toBeNull();
-  });
-});
-
-describe('getThreadTagId', () => {
-  it('returns first color found across thread emails', () => {
-    const emails = [
-      makeEmail({ id: 'e1', keywords: { $seen: true } }),
-      makeEmail({ id: 'e2', keywords: { '$label:blue': true } }),
-    ];
-    expect(getThreadTagId(emails)).toBe('blue');
-  });
-
-  it('returns null when no emails have color tags', () => {
-    const emails = [
-      makeEmail({ id: 'e1', keywords: { $seen: true } }),
-      makeEmail({ id: 'e2', keywords: { $flagged: true } }),
-    ];
-    expect(getThreadTagId(emails)).toBeNull();
-  });
-
-  it('returns first tag from earliest tagged email', () => {
-    const emails = [
-      makeEmail({ id: 'e1', keywords: { '$label:red': true } }),
-      makeEmail({ id: 'e2', keywords: { '$label:blue': true } }),
-    ];
-    expect(getThreadTagId(emails)).toBe('red');
-  });
-
-  it('returns legacy tag from thread emails', () => {
-    const emails = [
-      makeEmail({ id: 'e1', keywords: { $seen: true } }),
-      makeEmail({ id: 'e2', keywords: { '$color:green': true } }),
-    ];
-    expect(getThreadTagId(emails)).toBe('green');
-  });
-
-  it('returns null for empty email array', () => {
-    expect(getThreadTagId([])).toBeNull();
   });
 });
 
@@ -470,9 +412,39 @@ describe('cross-account thread identity (#1012)', () => {
     expect(group.emailCount).toBe(7);
   });
 
-  it('uses the message id as both id and key when threading is disabled', () => {
+  it('uses the message as the thread when threading is disabled', () => {
     const [group] = groupEmailsByThread([inAccount('a', { id: 'm1', threadId: 'b' })], true);
-    expect(group.threadKey).toBe('m1');
+    expect(group.threadKey).toBe('login-a/acct-a:m1');
     expect(group.threadId).toBe('m1');
+  });
+
+  // The Scheduled list never threads. Live, the own and the group's scheduled
+  // mail were both "qaaaaae": one row, and the group's could not be opened.
+  it('keeps same-id messages of different accounts apart when threading is disabled', () => {
+    const groups = groupEmailsByThread([
+      inAccount('a', { id: 'm1', threadId: 'b' }),
+      inAccount('b', { id: 'm1', threadId: 'b' }),
+    ], true);
+    expect(groups.map((g) => g.emails.length)).toEqual([1, 1]);
+  });
+});
+
+// #1985: a conversation row is starred while any message is.
+describe('starToggleTargets', () => {
+  const newest = makeEmail({ id: 'newest' });
+  const older = makeEmail({ id: 'older', keywords: { $seen: true, $flagged: true } });
+  const oldest = makeEmail({ id: 'oldest', keywords: { $seen: true, $flagged: true } });
+
+  it('takes the star off every starred message of a starred conversation', () => {
+    expect(starToggleTargets(newest, [newest, older, oldest]).map((e) => e.id)).toEqual(['older', 'oldest']);
+  });
+
+  it('stars the newest message of a conversation without a star', () => {
+    const plain = makeEmail({ id: 'plain' });
+    expect(starToggleTargets(newest, [newest, plain]).map((e) => e.id)).toEqual(['newest']);
+  });
+
+  it('toggles the message itself outside a conversation', () => {
+    expect(starToggleTargets(older).map((e) => e.id)).toEqual(['older']);
   });
 });

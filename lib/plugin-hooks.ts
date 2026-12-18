@@ -1,68 +1,14 @@
-// Plugin Hook Bus - event bus system for plugin lifecycle hooks
+// The plugin hooks: one bus per hook, by domain (plugin-hook-bus.ts has the
+// bus itself), and removing a plugin's handlers from all of them.
 
-import type { CalendarEventFormView, Disposable } from './plugin-types';
+import type { CalendarEventFormView } from './plugin-types';
+import { DEFAULT_TIMEOUT_MS, HookBus } from './plugin-hook-bus';
+import { rowBadgeHandlersChanged } from './plugin-sandbox/row-badges';
+import { senderHandlersChanged } from './plugin-sandbox/sender-resolve';
+import { linkChecksChanged } from './link-check-changes';
 
-// ─── Error Tracker (Circuit Breaker) ─────────────────────────
+// ─── Hook budgets ─────────────────────────────────────────────
 
-interface ErrorRecord {
-  timestamps: number[];
-  disabled: boolean;
-}
-
-const ERROR_THRESHOLD = 3;
-const ERROR_WINDOW_MS = 60_000;
-
-class PluginErrorTracker {
-  private records = new Map<string, ErrorRecord>();
-  private onAutoDisable?: (pluginId: string, error: unknown) => void;
-
-  setAutoDisableCallback(cb: (pluginId: string, error: unknown) => void): void {
-    this.onAutoDisable = cb;
-  }
-
-  record(pluginId: string, error: unknown): void {
-    const now = Date.now();
-    let rec = this.records.get(pluginId);
-    if (!rec) {
-      rec = { timestamps: [], disabled: false };
-      this.records.set(pluginId, rec);
-    }
-
-    // Prune old timestamps
-    rec.timestamps = rec.timestamps.filter(t => now - t < ERROR_WINDOW_MS);
-    rec.timestamps.push(now);
-
-    console.error(`[plugin:${pluginId}] Hook error:`, error);
-
-    if (rec.timestamps.length >= ERROR_THRESHOLD && !rec.disabled) {
-      rec.disabled = true;
-      console.error(`[plugin:${pluginId}] Auto-disabled after ${ERROR_THRESHOLD} errors in ${ERROR_WINDOW_MS / 1000}s`);
-      this.onAutoDisable?.(pluginId, error);
-    }
-  }
-
-  isDisabled(pluginId: string): boolean {
-    return this.records.get(pluginId)?.disabled ?? false;
-  }
-
-  reset(pluginId: string): void {
-    this.records.delete(pluginId);
-  }
-
-  resetAll(): void {
-    this.records.clear();
-  }
-}
-
-export const pluginErrorTracker = new PluginErrorTracker();
-
-// ─── Timeout Helper ──────────────────────────────────────────
-
-const DEFAULT_TIMEOUT_MS = 5000;
-// Intercept hooks frequently block on user confirmation modals (send,
-// reply-all, mailto, attachment upload), so they need a much longer budget
-// than observer / transform hooks.
-const INTERCEPT_TIMEOUT_MS = 60_000;
 // onBeforeBlobUpload handlers may ask the user and then push the attachment
 // to an external store before handing back a link (see
 // ExternalAttachmentResult): a real upload of a file too big to mail, which
@@ -70,256 +16,10 @@ const INTERCEPT_TIMEOUT_MS = 60_000;
 // counted them toward auto-disable.
 const BLOB_UPLOAD_TIMEOUT_MS = 15 * 60_000;
 
-class HookTimeoutError extends Error {}
-
-/** Tells the hook timer when a plugin is waiting on the user. */
-export interface HookDialogGate {
-  /** True while the plugin has a dialog open or queued. */
-  hasOpenDialog(pluginId: string): boolean;
-  /** Calls `cb` once the plugin has no dialog left; returns an unsubscribe. */
-  whenDialogsClosed(pluginId: string, cb: () => void): () => void;
-}
-
-let dialogGate: HookDialogGate | null = null;
-
-/**
- * A handler that asks the user something (a PGP passphrase inside
- * onRenderEmailBody) is not hung. The loader passes the dialog queue in here
- * so the timer stops while that plugin has a dialog open and starts over with
- * the full budget once the user has answered (#1302).
- */
-export function setHookDialogGate(gate: HookDialogGate | null): void {
-  dialogGate = gate;
-}
-
-function withTimeout<T>(pluginId: string, promise: T | Promise<T>, ms: number = DEFAULT_TIMEOUT_MS): Promise<T> {
-  if (!(promise instanceof Promise)) return Promise.resolve(promise);
-  return new Promise<T>((resolve, reject) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let stopWaiting: (() => void) | undefined;
-    const arm = () => {
-      stopWaiting = undefined;
-      timer = setTimeout(expire, ms);
-    };
-    const expire = () => {
-      if (dialogGate?.hasOpenDialog(pluginId)) {
-        stopWaiting = dialogGate.whenDialogsClosed(pluginId, arm);
-        return;
-      }
-      reject(new HookTimeoutError(`Hook timed out after ${ms}ms`));
-    };
-    const settle = () => {
-      clearTimeout(timer);
-      stopWaiting?.();
-    };
-    arm();
-    promise.then(
-      (val) => { settle(); resolve(val); },
-      (err) => { settle(); reject(err); },
-    );
-  });
-}
-
-// ─── HookBus ─────────────────────────────────────────────────
-
-/**
- * What a `takeOver` hook decided: `default` lets the host do its own thing,
- * `handled` means a plugin did it, `aborted` means a plugin stopped it on
- * purpose (failed, or the user cancelled a prompt), and `failed` means a
- * handler threw or timed out.
- */
-export type TakeOverOutcome = 'default' | 'handled' | 'aborted' | 'failed';
-
-/** A handler returns `{ abort: true }` to stop a `takeOver` operation. */
-export function isAbortResult(value: unknown): value is { abort: true } {
-  return typeof value === 'object' && value !== null && (value as { abort?: unknown }).abort === true;
-}
-
 // A plugin that takes the send over may wait on a passphrase prompt first.
 // When this budget runs out the host keeps the draft, but the plugin may
 // still finish the send, so it has to be long enough for a slow user.
 const COMPOSE_SEND_TIMEOUT_MS = 10 * 60_000;
-
-interface HookEntry<T extends (...args: never[]) => unknown> {
-  pluginId: string;
-  handler: T;
-  order: number;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export class HookBus<T extends (...args: any[]) => any> {
-  private handlers: HookEntry<T>[] = [];
-
-  /**
-   * @param timeoutMs Per-handler budget for `emit` / `emitSync` / `transform`.
-   *   Defaults to 5s; a bus whose handlers legitimately do network work sets
-   *   its own (see `onBeforeBlobUpload`). `intercept` keeps its own longer
-   *   budget because those hooks block on user dialogs.
-   * @param opts.failClosed For intercepts guarding an action that can't be
-   *   taken back (sending mail): a handler that throws or runs out of time
-   *   cancels the action instead of letting it through.
-   */
-  constructor(
-    private readonly timeoutMs: number = DEFAULT_TIMEOUT_MS,
-    private readonly opts: { failClosed?: boolean } = {},
-  ) {}
-
-  register(pluginId: string, handler: T, order: number = 100): Disposable {
-    const entry: HookEntry<T> = { pluginId, handler, order };
-    this.handlers.push(entry);
-    this.handlers.sort((a, b) => a.order - b.order);
-    return {
-      dispose: () => {
-        this.handlers = this.handlers.filter(h => h !== entry);
-      },
-    };
-  }
-
-  /** Remove all handlers for a given plugin */
-  removePlugin(pluginId: string): void {
-    this.handlers = this.handlers.filter(h => h.pluginId !== pluginId);
-  }
-
-  /** Remove all handlers */
-  clear(): void {
-    this.handlers = [];
-  }
-
-  get size(): number {
-    return this.handlers.length;
-  }
-
-  /** Fire all handlers (observer pattern - no return values used) */
-  async emit(...args: Parameters<T>): Promise<void> {
-    for (const { pluginId, handler } of this.handlers) {
-      if (pluginErrorTracker.isDisabled(pluginId)) continue;
-      try {
-        await withTimeout(pluginId, handler(...args), this.timeoutMs);
-      } catch (err) {
-        pluginErrorTracker.record(pluginId, err);
-      }
-    }
-  }
-
-  /** Synchronous emit for performance-critical paths */
-  emitSync(...args: Parameters<T>): void {
-    for (const { pluginId, handler } of this.handlers) {
-      if (pluginErrorTracker.isDisabled(pluginId)) continue;
-      try {
-        handler(...args);
-      } catch (err) {
-        pluginErrorTracker.record(pluginId, err);
-      }
-    }
-  }
-
-  /** Observer emit to one plugin's handlers only. */
-  async emitTo(pluginId: string, ...args: Parameters<T>): Promise<void> {
-    for (const { pluginId: owner, handler } of this.handlers) {
-      if (owner !== pluginId || pluginErrorTracker.isDisabled(owner)) continue;
-      try {
-        await withTimeout(owner, handler(...args), this.timeoutMs);
-      } catch (err) {
-        pluginErrorTracker.record(owner, err);
-      }
-    }
-  }
-
-  /** Fire handlers as interceptors - any returning false cancels the operation */
-  async intercept(...args: Parameters<T>): Promise<boolean> {
-    return (await this.interceptOutcome(...args)) === 'allowed';
-  }
-
-  /**
-   * Like `intercept`, but says why an operation was stopped: `vetoed` when a
-   * handler said no (it is expected to have told the user), `failed` when a
-   * fail-closed bus stopped it because a handler threw or ran out of time.
-   */
-  async interceptOutcome(...args: Parameters<T>): Promise<'allowed' | 'vetoed' | 'failed'> {
-    for (const { pluginId, handler } of this.handlers) {
-      if (pluginErrorTracker.isDisabled(pluginId)) continue;
-      try {
-        const result = await withTimeout(pluginId, handler(...args), Math.max(this.timeoutMs, INTERCEPT_TIMEOUT_MS));
-        if (result === false) return 'vetoed';
-      } catch (err) {
-        pluginErrorTracker.record(pluginId, err);
-        if (this.opts.failClosed) return 'failed';
-      }
-    }
-    return 'allowed';
-  }
-
-  /**
-   * Fire handlers that may take an operation over (see `onComposeSend`).
-   * Unlike `intercept`, this fails closed: a handler that throws or runs out
-   * of time stops the operation instead of letting the host's default run,
-   * which for a send would put an unsigned message on the wire (#1207).
-   */
-  async takeOver(...args: Parameters<T>): Promise<TakeOverOutcome> {
-    for (const { pluginId, handler } of this.handlers) {
-      if (pluginErrorTracker.isDisabled(pluginId)) continue;
-      let result: unknown;
-      try {
-        result = await withTimeout(pluginId, handler(...args), Math.max(this.timeoutMs, INTERCEPT_TIMEOUT_MS));
-      } catch (err) {
-        pluginErrorTracker.record(pluginId, err);
-        return 'failed';
-      }
-      if (result === false) return 'handled';
-      if (isAbortResult(result)) return 'aborted';
-    }
-    return 'default';
-  }
-
-  /**
-   * For "before" hooks whose handlers may stop an action (return `false`) or
-   * change what it does (return a value). Handlers run once each, in order,
-   * with the intercept budget; `accept` turns a return value into the next
-   * value, or returns undefined to ignore it. A handler that throws or runs
-   * out of time is skipped (fail open), and counts as a failure like any
-   * other hook error.
-   */
-  async interceptWithValue<V>(
-    initial: V,
-    accept: (result: unknown, current: V) => V | undefined,
-    opts: { timeoutMs?: number } = {},
-  ): Promise<{ allowed: false } | { allowed: true; value: V }> {
-    const budget = opts.timeoutMs ?? Math.max(this.timeoutMs, INTERCEPT_TIMEOUT_MS);
-    let value = initial;
-    for (const { pluginId, handler } of this.handlers) {
-      if (pluginErrorTracker.isDisabled(pluginId)) continue;
-      let result: unknown;
-      try {
-        result = await withTimeout(pluginId, (handler as (v: V) => unknown)(value), budget);
-      } catch (err) {
-        pluginErrorTracker.record(pluginId, err);
-        continue;
-      }
-      if (result === false) return { allowed: false };
-      if (result === undefined || result === null || result === true) continue;
-      const next = accept(result, value);
-      if (next !== undefined) value = next;
-    }
-    return { allowed: true, value };
-  }
-
-  /** Fire handlers as transforms - each receives the output of the previous */
-  async transform<V>(initial: V, ...rest: unknown[]): Promise<V> {
-    let value = initial;
-    for (const { pluginId, handler } of this.handlers) {
-      if (pluginErrorTracker.isDisabled(pluginId)) continue;
-      try {
-        const result = await withTimeout(pluginId, handler(value, ...rest), this.timeoutMs);
-        if (result !== undefined && result !== false) {
-          value = result as V;
-        }
-      } catch (err) {
-        pluginErrorTracker.record(pluginId, err);
-      }
-    }
-    return value;
-  }
-}
 
 // ─── Attachment Offload Result ───────────────────────────────
 
@@ -424,6 +124,9 @@ export const emailHooks = {
   // Intercept hook - fired when a mailto: link is clicked.
   // Return false to prevent the browser from opening the system mail client.
   onMailtoIntercept: new HookBus(),
+  // Observer, one plugin at a time (emitTo): the composer opened from a link
+  // with x-<plugin id>-<name> parameters for that plugin (lib/plugin-link-params.ts).
+  onComposeFromLink: new HookBus(),
   // Transform hook - fires after onBeforeEmailSend has not cancelled,
   // immediately before the message is handed to the JMAP submission. Handlers
   // receive an OutgoingEmail and return a modified copy (or undefined to pass
@@ -464,9 +167,10 @@ export const emailHooks = {
   // renderer for an attachment. Initial value: AttachmentPreview, second
   // argument: AttachmentInfo.
   onAttachmentPreview: new HookBus(),
-  // Transform hook - lets plugins contribute additional results to the global
-  // search panel. Initial value: ExternalSearchResult[]. Second argument:
-  // { query: string, filters: SearchFilters }.
+  // Lets plugins contribute results from elsewhere to a search, drawn above
+  // its message list (lib/plugin-search-results.ts). Each handler is asked
+  // on its own with an empty ExternalSearchResult[] and { query, filters },
+  // so a click can go back to the plugin that gave the entry.
   onProvideSearchResults: new HookBus(),
   // Observer fired (debounced) when the composer draft body, subject, or
   // recipients change. Handler receives a DraftView snapshot. Use for AI
@@ -510,6 +214,10 @@ export const calendarHooks = {
   onAfterEventUpdate: new HookBus(),
   onBeforeEventDelete: new HookBus(),
   onAfterEventDelete: new HookBus(),
+  onCreatingEvent: new HookBus(),
+  onFetchingEvents: new HookBus(),
+  onBeforeFetchEvents: new HookBus(),
+  onUpdatingEvent: new HookBus(),
   onBeforeEventRsvp: new HookBus(),
   onEventRsvp: new HookBus(),
   onBeforeEventsImport: new HookBus(),
@@ -519,6 +227,12 @@ export const calendarHooks = {
   onCalendarChange: new HookBus(),
   onCalendarVisibilityToggle: new HookBus(),
   onICalSubscriptionChange: new HookBus(),
+  // Intercept hook - fires before Bulwark shows a reminder (an event's or a
+  // task's display alert), in every open tab. Return false to show it
+  // yourself: no toast, no sound and no title alert for that reminder.
+  // Fails open within the default budget, so a hung plugin delays a
+  // reminder by seconds, never drops it.
+  onBeforeCalendarAlert: new HookBus(DEFAULT_TIMEOUT_MS, { interceptTimeoutMs: DEFAULT_TIMEOUT_MS }),
   onCalendarAlert: new HookBus(),
   onCalendarAlertAcknowledge: new HookBus(),
   // Transform hook - fires when the event form is open and start/end change.
@@ -597,6 +311,12 @@ export const fileHooks = {
   onFileFavoriteToggle: new HookBus(),
   onFileSelectionChange: new HookBus(),
   onFileUndo: new HookBus(),
+  // Lets plugins contribute results from elsewhere to what is typed in the
+  // Files search bar, drawn above the folder's list
+  // (lib/plugin-file-search-results.ts). Each handler is asked on its own
+  // with an empty ExternalFileSearchResult[] and { query, folder }, so a
+  // click can go back to the plugin that gave the entry.
+  onProvideFileSearchResults: new HookBus(),
 };
 
 // §7.5 Auth Hooks
@@ -641,6 +361,9 @@ export const identityHooks = {
   onIdentityDelete: new HookBus(),
   onIdentitySelect: new HookBus(),
   onSignatureRender: new HookBus(),
+  // Asked when a reply, reply-all, forward or quick reply picks its From:
+  // a handler returns an identity id (lib/plugin-reply-identity.ts).
+  onSelectReplyIdentity: new HookBus(),
 };
 
 // §7.8 Filter Hooks
@@ -704,11 +427,12 @@ export const uiHooks = {
   onDeviceTypeChange: new HookBus(),
   onColumnResize: new HookBus(),
   onMobileBack: new HookBus(),
-  // Intercept hook - fires when the user clicks an external link inside the
-  // app (typically inside an email body iframe). Handler receives
-  // ExternalLinkContext; return false to cancel the navigation. Mutate
-  // `href` in place to rewrite (e.g. strip UTM params, route via a proxy).
-  onBeforeExternalLink: new HookBus(),
+  // Intercept hook - fires when the user opens an outside link anywhere in
+  // the app (message bodies, the reader view, events, contacts,
+  // notifications, unsubscribe links, other plugins' ui.openExternalUrl;
+  // lib/plugin-hook-result.ts). Handler receives ExternalLinkContext; return
+  // false to cancel the navigation or { href } to send it elsewhere.
+  onBeforeExternalLink: new HookBus(undefined, { onChange: linkChecksChanged }),
   // Observer (debounced) fired when the user changes the active text
   // selection inside an app surface. Receives SelectionContext.
   onTextSelectionChange: new HookBus(),
@@ -794,6 +518,10 @@ export const sidebarAppHooks = {
 // and return a URL string to use as the avatar, or undefined/null to pass through to the next handler.
 export const avatarHooks = {
   onAvatarResolve: new HookBus(),
+  // Transform hook (#633): handlers receive (current: { name, email } | null,
+  // { email: EmailSummary }) and return the sender to show for the message
+  // instead of its From, or undefined/null to pass through. Display only.
+  onSenderResolve: new HookBus(undefined, { onChange: senderHandlersChanged }),
 };
 
 // §7.23 Router Hooks
@@ -812,7 +540,8 @@ export const renderHooks = {
   // Second argument: { emailId: string; email: EmailReadView }
   // Handlers return a new (or extended) badges array.
   // Rendered by the email list row component next to the subject line.
-  onEmailListItemRender: new HookBus(),
+  // Rows drawn before a plugin started ask again once its handler is there.
+  onEmailListItemRender: new HookBus(undefined, { onChange: rowBadgeHandlersChanged }),
   // Transform hook - runs when an email is opened, BEFORE the viewer computes
   // the body it will render. Initial value: RenderableBody { html, text,
   // attachments, handledBy? }. Second argument: MessageContext { id,

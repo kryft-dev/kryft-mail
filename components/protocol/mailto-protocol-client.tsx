@@ -1,41 +1,12 @@
 "use client";
 
+import { openFallbackAppTab, protocolPathPrefix, returnToSourcePage, shouldOpenFallbackAppTab } from "@/components/protocol/protocol-page";
 import { useEffect } from "react";
+import { MailSkeleton } from "@/components/boot-skeleton/mail-skeleton";
+import type { RailLabels } from "@/components/boot-skeleton/shell";
 import { parseMailto } from "@/lib/protocol-handlers/mailto";
 import { requestOpenMailtoInExistingClient, savePendingMailto } from "@/lib/protocol-handlers/session";
 import { useSettingsStore } from "@/stores/settings-store";
-
-type StandaloneNavigator = Navigator & { standalone?: boolean };
-
-function getProtocolPathPrefix(): string {
-  const marker = "/protocol/mailto";
-  const index = window.location.pathname.indexOf(marker);
-  return index > 0 ? window.location.pathname.slice(0, index) : "";
-}
-
-function returnToSourcePage() {
-  window.close();
-
-  window.setTimeout(() => {
-    if (window.history.length > 1) {
-      window.history.back();
-    }
-  }, 150);
-}
-
-function openFallbackAppTab(raw: string): boolean {
-  const url = `${getProtocolPathPrefix()}/protocol/mailto?url=${encodeURIComponent(raw)}&fallback=1`;
-  const opened = window.open(url, "_blank");
-  if (!opened) return false;
-  opened.opener = null;
-  return true;
-}
-
-function shouldOpenFallbackAppTab(): boolean {
-  const standalone = window.matchMedia?.("(display-mode: standalone)").matches
-    || (navigator as StandaloneNavigator).standalone === true;
-  return !standalone && window.history.length > 1;
-}
 
 async function focusExistingClient() {
   if (!("serviceWorker" in navigator)) return;
@@ -51,9 +22,11 @@ async function focusExistingClient() {
 
 interface MailtoProtocolClientProps {
   openingText: string;
+  /** The phone bottom bar's labels for the skeleton. */
+  labels?: RailLabels;
 }
 
-export function MailtoProtocolClient({ openingText }: MailtoProtocolClientProps) {
+export function MailtoProtocolClient({ openingText, labels }: MailtoProtocolClientProps) {
   useEffect(() => {
     let cancelled = false;
 
@@ -66,7 +39,7 @@ export function MailtoProtocolClient({ openingText }: MailtoProtocolClientProps)
 
       if (parsed) {
         if (!isFallbackAppTab && openMode === "new-tab") {
-          if (raw && shouldOpenFallbackAppTab() && openFallbackAppTab(raw)) {
+          if (raw && shouldOpenFallbackAppTab() && openFallbackAppTab("mailto", raw)) {
             returnToSourcePage();
             return;
           }
@@ -80,7 +53,7 @@ export function MailtoProtocolClient({ openingText }: MailtoProtocolClientProps)
             return;
           }
 
-          if (raw && shouldOpenFallbackAppTab() && openFallbackAppTab(raw)) {
+          if (raw && shouldOpenFallbackAppTab() && openFallbackAppTab("mailto", raw)) {
             returnToSourcePage();
             return;
           }
@@ -89,7 +62,7 @@ export function MailtoProtocolClient({ openingText }: MailtoProtocolClientProps)
         savePendingMailto(parsed);
       }
 
-      window.location.replace(`${getProtocolPathPrefix()}/`);
+      window.location.replace(`${protocolPathPrefix("mailto")}/`);
     }
 
     void handleMailto();
@@ -99,9 +72,7 @@ export function MailtoProtocolClient({ openingText }: MailtoProtocolClientProps)
     };
   }, []);
 
-  return (
-    <main className="flex min-h-screen items-center justify-center">
-      <p>{openingText}</p>
-    </main>
-  );
+  // The mail page this hands over to, where the composer opens: its skeleton,
+  // with the opening text as the status message.
+  return <MailSkeleton label={openingText} labels={labels} />;
 }

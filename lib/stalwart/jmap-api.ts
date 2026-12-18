@@ -17,9 +17,15 @@
  * this process — see calendar-agenda's session handling).
  */
 
+import { desktopRedirectRefused } from '@/lib/desktop/server-redirect';
 import { fetchJmapServer } from '@/lib/stalwart/server-fetch';
+import { UPSTREAM_JSON_MAX_BYTES, readJsonCapped } from '@/lib/security/capped-body';
+import { forwardedClientHeaders } from '@/lib/auth/client-address';
 
 const MAX_REDIRECTS = 3;
+
+/** A JMAP method call or response (RFC 8620 section 3.2): name, arguments, call id. */
+export type JmapInvocation = [name: string, args: Record<string, unknown>, callId: string];
 
 /**
  * `trusted` mirrors `StalwartCredentials.trusted`: pass `false` for a
@@ -27,6 +33,8 @@ const MAX_REDIRECTS = 3;
  */
 export interface JmapFetchOptions {
   trusted?: boolean;
+  /** Address of the browser behind the request, see lib/auth/client-address.ts. */
+  clientIp?: string;
 }
 
 export interface JmapSessionDocument {
@@ -70,6 +78,7 @@ export async function postJmap(
       headers: {
         'Authorization': authHeader,
         'Content-Type': 'application/json',
+        ...forwardedClientHeaders(options.clientIp),
       },
       body,
       redirect: 'manual',
@@ -83,7 +92,7 @@ export async function postJmap(
     if (!location) return response;
 
     const next = new URL(location, url);
-    if (!isTrustedRedirect(url, next)) {
+    if (!isTrustedRedirect(url, next) || desktopRedirectRefused(url, next, options.trusted !== false)) {
       throw new JmapRedirectError(
         `JMAP endpoint redirected to an untrusted host: ${next.host}`,
       );
@@ -109,11 +118,12 @@ export async function fetchJmapSession(
     try {
       const res = await fetchJmapServer(url, {
         method: 'GET',
-        headers: { Authorization: authHeader },
+        headers: { Authorization: authHeader, ...forwardedClientHeaders(options.clientIp) },
         redirect: 'follow',
       }, options.trusted);
       if (!res.ok) continue;
-      const session = (await res.json()) as JmapSessionDocument;
+      // An oversized session throws here, and the next candidate is tried.
+      const session = await readJsonCapped<JmapSessionDocument>(res, UPSTREAM_JSON_MAX_BYTES);
       if (session && typeof session === 'object' && session.primaryAccounts) {
         return session;
       }

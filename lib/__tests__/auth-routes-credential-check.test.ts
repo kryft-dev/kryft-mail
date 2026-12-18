@@ -56,6 +56,7 @@ vi.mock('@/lib/stalwart/auth-context', () => ({
   setStalwartAuthContext: (...args: unknown[]) => setStalwartAuthContext(...args),
   setStalwartAuthContextInStore: (...args: unknown[]) => setStalwartAuthContextInStore(...args),
   clearStalwartAuthContextInStore: vi.fn(),
+  readStalwartAuthContextFromStore: () => null,
 }));
 
 const recordLogin = vi.fn();
@@ -231,6 +232,34 @@ describe('POST /api/auth/session (GHSA-wxcm-j4jc-9fxq)', () => {
     );
   });
 
+  it('refuses password sign-in when only OAuth logins are allowed', async () => {
+    config.oauthEnabled = true;
+    config.oauthOnly = true;
+    const { status, body } = await postSession({
+      serverUrl: SERVER, username: 'alice@example.org', password: 'alice-secret', slot: 0,
+    });
+    expect(status).toBe(403);
+    expect(body.error).toMatch(/disabled/i);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(cookieSet).not.toHaveBeenCalled();
+  });
+
+  it('mints cookies for a password when the OAuth-only fallback is enabled', async () => {
+    config.oauthEnabled = true;
+    config.oauthOnly = true;
+    config.oauthPasswordFallbackEnabled = true;
+    const { status, body } = await postSession({
+      serverUrl: SERVER, username: 'alice@example.org', password: 'alice-secret', slot: 0,
+    });
+    expect(status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledWith(
+      `${SERVER}/.well-known/jmap`,
+      expect.objectContaining({ headers: { Authorization: basic('alice@example.org', 'alice-secret') } }),
+    );
+    expect(cookieSet).toHaveBeenCalledTimes(1);
+  });
+
   it('records the account a bare Bearer claim resolves to, so per-user data is not keyed on the claim', async () => {
     const { status } = await postSession({ serverUrl: SERVER, username: 'mallory', token: 'tok-mallory', slot: 0 });
     expect(status).toBe(200);
@@ -303,12 +332,15 @@ describe('POST /api/auth/stalwart-context (GHSA-wxcm-j4jc-9fxq)', () => {
     expect(setStalwartAuthContext).toHaveBeenCalledWith(0, expect.objectContaining({ username: 'linus@example.org' }));
   });
 
-  it('accepts the bare local part of the session username (Stalwart canonicalizes it)', async () => {
+  it('refuses an address on a domain the bare session username does not name', async () => {
+    // `lrath` holds no address at corp.example; lrath@corp.example may be
+    // another account's login, with its own synced settings.
     const { status } = await postContext({
       serverUrl: SERVER, username: 'lrath@corp.example', authHeader: 'Bearer tok-linus', slot: 0,
     });
-    expect(status).toBe(200);
-    expect(identityGetCalls).toBe(0);
+    expect(status).toBe(403);
+    expect(identityGetCalls).toBe(1);
+    expect(setStalwartAuthContext).not.toHaveBeenCalled();
   });
 
   it('still mints the context for a Basic credential the server accepts', async () => {
@@ -317,6 +349,54 @@ describe('POST /api/auth/stalwart-context (GHSA-wxcm-j4jc-9fxq)', () => {
     });
     expect(status).toBe(200);
     expect(setStalwartAuthContext).toHaveBeenCalledWith(2, expect.objectContaining({ username: 'alice@example.org', serverUrl: SERVER }));
+  });
+});
+
+describe('OAUTH_ONLY on the routes that take a password (GHSA-pgpj-r2xr-985r)', () => {
+  async function postTotpExchange(body: unknown) {
+    const { POST } = await import('@/app/api/auth/totp-token-exchange/route');
+    const res = (await POST(mockRequest(body) as unknown as Parameters<typeof POST>[0])) as unknown as RouteResponse;
+    return { status: res.status, body: await res.json() };
+  }
+
+  beforeEach(() => {
+    config.oauthEnabled = true;
+    config.oauthOnly = true;
+  });
+
+  it('stalwart-context refuses a Basic app password without asking the server', async () => {
+    const { status } = await postContext({
+      serverUrl: SERVER, username: 'alice@example.org', authHeader: basic('alice@example.org', 'alice-secret'), slot: 0,
+    });
+    expect(status).toBe(403);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(setStalwartAuthContext).not.toHaveBeenCalled();
+  });
+
+  it('stalwart-context still takes a Bearer token from the identity provider', async () => {
+    const { status } = await postContext({
+      serverUrl: SERVER, username: 'mallory@example.org', authHeader: 'Bearer tok-mallory', slot: 0,
+    });
+    expect(status).toBe(200);
+    expect(setStalwartAuthContext).toHaveBeenCalledTimes(1);
+  });
+
+  it('stalwart-context takes Basic again when the password fallback is on', async () => {
+    config.oauthPasswordFallbackEnabled = true;
+    const { status } = await postContext({
+      serverUrl: SERVER, username: 'alice@example.org', authHeader: basic('alice@example.org', 'alice-secret'), slot: 0,
+    });
+    expect(status).toBe(200);
+  });
+
+  it('totp-token-exchange refuses a password login without contacting the server', async () => {
+    const { status, body } = await postTotpExchange({
+      serverUrl: SERVER, username: 'alice@example.org', password: 'alice-secret', redirectUri: `https://${HOST}/en/auth/callback`,
+    });
+    expect(status).toBe(403);
+    expect(body.error).toBe('password_login_disabled');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(cookieSet).not.toHaveBeenCalled();
   });
 });
 

@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const apiFetch = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/browser-navigation', () => ({ apiFetch }));
 
-import { useSettingsStore, DEFAULT_KEYWORDS } from '../settings-store';
+import { useSettingsStore } from '../settings-store';
+import { DEFAULT_KEYWORDS } from '../settings-keywords';
 import { useContactStore } from '../contact-store';
 import { clearAllHooks, settingsHooks } from '@/lib/plugin-hooks';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
@@ -53,6 +54,19 @@ describe('settings plugin hooks', () => {
 
     expect(useSettingsStore.getState().sendDelaySeconds).toBe(0);
     expect(after).not.toHaveBeenCalled();
+  });
+
+  it('lets no plugin hold up turning proofreading off, overall or for one plugin (#1397)', async () => {
+    useSettingsStore.setState({ proofreading: true, proofreadingPlugins: {} });
+    settingsHooks.onBeforeSettingChange.register('test', () => false);
+    useSettingsStore.getState().updateSetting('proofreading', false);
+    useSettingsStore.getState().updateSetting('proofreadingPlugins', { lt: false });
+    expect(useSettingsStore.getState().proofreading).toBe(false);
+    expect(useSettingsStore.getState().proofreadingPlugins).toEqual({ lt: false });
+    // Turning it on still asks.
+    useSettingsStore.getState().updateSetting('proofreading', true);
+    await flush();
+    expect(useSettingsStore.getState().proofreading).toBe(false);
   });
 
   it('applies synchronously when no plugin intercepts', () => {

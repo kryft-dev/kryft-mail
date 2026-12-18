@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { JMAPClient, sendMethodErrors } from '../jmap/client';
+import { JMAPClient } from '../jmap/client';
+import { sendMethodErrors } from '../jmap/email-submission';
 
 // JMAP names a failed method call "error" (RFC 8620 §3.6.2); the client used
 // to test for "<Method>/error", which never matches.
@@ -64,5 +65,17 @@ describe('search method errors', () => {
     const client = clientResponding([unsupported]);
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await expect(client.advancedSearchEmails({ text: 'x' })).rejects.toThrow('Search failed: Unsupported filter');
+  });
+});
+
+describe('submission method errors', () => {
+  it('cancelEmailSubmission reports a failed call instead of a cancel, and destroys nothing', async () => {
+    const client = clientResponding([['error', { type: 'serverFail', description: 'Temporary failure' }, '0']]);
+
+    await expect(client.cancelEmailSubmission('sub-1', 'a1')).rejects.toThrow('Temporary failure');
+
+    // The mail may still be queued, and its record is the only way to cancel it.
+    const request = (client as unknown as { request: ReturnType<typeof vi.fn> }).request;
+    expect(request).toHaveBeenCalledTimes(1);
   });
 });

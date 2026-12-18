@@ -1,6 +1,9 @@
 /**
  * Multi-server JMAP support: schema, parsing, lookup, and redaction helpers.
  */
+import { isDesktopTrustedServer } from '@/lib/desktop/trusted-servers';
+import { parseHttpUrl } from '@/lib/http-url';
+
 
 export interface JmapServerOAuthConfig {
   clientId?: string;
@@ -17,6 +20,26 @@ export interface JmapServerEntry {
   label: string;
   url: string;
   domains?: string[];
+  /**
+   * The server's superusers may open the admin console without the admin
+   * password (stalwartAdminAccess "auto"), as those of the instance's own
+   * server (jmapServerUrl) may. Off unless the admin sets it: a listed server
+   * may be run by someone else. Never sent to the browser outside the admin
+   * dashboard.
+   */
+  adminAccess?: boolean;
+  /**
+   * Where Bulwark's own server reaches this server, when `url` (what browsers
+   * use) doesn't work from inside its network (#1294). Never sent to the
+   * browser outside the admin dashboard.
+   */
+  internalUrl?: string;
+  /**
+   * Only as an extra account, next to a sign-in to a server that isn't
+   * extra-only (#1687): left off the sign-in page and refused by the sign-in
+   * routes without one (lib/auth/extra-account.ts). For a legacy-proxy.
+   */
+  extraAccountOnly?: boolean;
   oauth?: JmapServerOAuthConfig & {
     /**
      * Set on the admin dashboard's view of an entry instead of the secret
@@ -32,6 +55,8 @@ export interface PublicJmapServerEntry {
   label: string;
   url: string;
   domains: string[];
+  /** Offered when adding an account, not on the first sign-in. */
+  extraAccountOnly?: boolean;
   oauth?: {
     clientId?: string;
     issuerUrl?: string;
@@ -41,17 +66,12 @@ export interface PublicJmapServerEntry {
 
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 
+/**
+ * Trims whitespace as well as trailing slashes, unlike
+ * withoutTrailingSlashes: these URLs are typed by an admin into the config.
+ */
 function trimUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
-}
-
-function isHttpUrl(url: string): boolean {
-  try {
-    const u = new URL(url);
-    return u.protocol === 'https:' || u.protocol === 'http:';
-  } catch {
-    return false;
-  }
 }
 
 /** Parse the raw config value (may be array, string JSON, or null). */
@@ -76,7 +96,7 @@ export function parseJmapServers(raw: unknown): JmapServerEntry[] {
     const label = typeof e.label === 'string' ? e.label.trim() : '';
     const url = typeof e.url === 'string' ? trimUrl(e.url) : '';
     if (!id || !ID_RE.test(id) || seen.has(id)) continue;
-    if (!url || !isHttpUrl(url)) continue;
+    if (!url || !parseHttpUrl(url)) continue;
     seen.add(id);
     const domains = Array.isArray(e.domains)
       ? e.domains
@@ -96,21 +116,47 @@ export function parseJmapServers(raw: unknown): JmapServerEntry[] {
       if (clientId || issuerUrl || clientSecret || endSessionUrl) {
         oauth = {};
         if (clientId) oauth.clientId = clientId;
-        if (issuerUrl && isHttpUrl(issuerUrl)) oauth.issuerUrl = issuerUrl;
+        if (issuerUrl && parseHttpUrl(issuerUrl)) oauth.issuerUrl = issuerUrl;
         if (clientSecret) oauth.clientSecret = clientSecret;
         if (buttonLabel) oauth.buttonLabel = buttonLabel;
-        if (endSessionUrl && isHttpUrl(endSessionUrl)) oauth.endSessionUrl = endSessionUrl;
+        if (endSessionUrl && parseHttpUrl(endSessionUrl)) oauth.endSessionUrl = endSessionUrl;
       }
     }
+    const internalUrl = typeof e.internalUrl === 'string' ? trimUrl(e.internalUrl) : '';
     out.push({
       id,
       label: label || id,
       url,
       ...(domains.length > 0 ? { domains } : {}),
+      ...(internalUrl && parseHttpUrl(internalUrl) ? { internalUrl } : {}),
       ...(oauth ? { oauth } : {}),
+      // Only an explicit true: anything else is the default, off.
+      ...(e.adminAccess === true ? { adminAccess: true } : {}),
+      ...(e.extraAccountOnly === true ? { extraAccountOnly: true } : {}),
     });
   }
   return out;
+}
+
+/**
+ * Whether a superuser of `serverUrl` counts as an admin of this webmail: the
+ * instance's own server (`globalServerUrl`; without one, the only entry of a
+ * list of one), or a listed server the admin marked with `adminAccess`. URLs
+ * compare like {@link findServerByUrl}: scheme, host in any letter case, path
+ * without trailing slashes.
+ */
+export function grantsAdminAccess(
+  serverUrl: string,
+  globalServerUrl: string | null | undefined,
+  servers: JmapServerEntry[],
+): boolean {
+  const target = normalizeUrl(serverUrl);
+  if (globalServerUrl) {
+    if (normalizeUrl(globalServerUrl) === target) return true;
+  } else if (servers.length === 1 && normalizeUrl(servers[0].url) === target) {
+    return true;
+  }
+  return servers.some((s) => s.adminAccess === true && normalizeUrl(s.url) === target);
 }
 
 /**
@@ -130,6 +176,7 @@ export function redactJmapServers(servers: JmapServerEntry[]): PublicJmapServerE
     label: s.label,
     url: s.url,
     domains: s.domains ?? [],
+    ...(s.extraAccountOnly ? { extraAccountOnly: true } : {}),
     ...(s.oauth && (s.oauth.clientId || s.oauth.issuerUrl)
       ? {
           oauth: {
@@ -188,7 +235,8 @@ export function findServerById(servers: JmapServerEntry[], id: string | null | u
   return servers.find((s) => s.id === id);
 }
 
-function normalizeUrl(url: string): string {
+/** The form two server URLs are compared in: host lower-cased, no trailing slash. */
+export function normalizeUrl(url: string): string {
   try {
     const u = new URL(trimUrl(url));
     return `${u.protocol}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
@@ -223,6 +271,10 @@ export function resolveTrustedJmapUrl(
   }
   const matched = servers.find((s) => normalizeUrl(s.url) === target);
   if (matched) return matched.url;
+  // A server the user approved in the desktop app. Spelled out, not IS_DESKTOP_BUILD:
+  // only this form lets the bundler drop the branch and the module behind it, so
+  // that no other build holds this path at all (scripts/standalone-guard.mjs checks).
+  if (process.env.NEXT_PUBLIC_BULWARK_DESKTOP === '1' && isDesktopTrustedServer(requestedUrl)) return trimUrl(requestedUrl);
   // No match - caller decides whether to honor the request anyway (e.g. when
   // allowCustomJmapEndpoint is enabled).
   return null;

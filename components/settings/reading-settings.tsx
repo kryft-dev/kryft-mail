@@ -1,59 +1,48 @@
 "use client";
 
-import { useEffect, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { useSettingsStore } from '@/stores/settings-store';
 import { SettingsSection, SettingItem, Select, ToggleSwitch } from './settings-section';
 import { DownloadsSettings } from './downloads-settings';
-import { TrustedSendersModal } from '@/components/trusted-senders-modal';
+import { PrivacyLinkRow } from './privacy-settings';
 import { ChevronRight } from '@/components/icons';
 import { usePolicyStore } from '@/stores/policy-store';
-import { useContactStore } from '@/stores/contact-store';
-import { useAuthStore } from '@/stores/auth-store';
+import { useReturnToListAfterAction } from '@/hooks/use-return-to-list';
+import { usePopoutsAvailable } from '@/hooks/use-popouts-available';
+import { hasDesktopWindows } from '@/lib/popout/support';
+import type { MessageDoubleClick } from '@/stores/settings-state';
 
 /**
  * The Reading page: the open message. Opening it, how its body is drawn,
- * remote images and trusted senders (the former Content & Senders tab), and
  * attachments, and (Advanced) how downloads are named, the former Downloads
- * tab. List, delete and swipe rows live on the Message list page.
+ * tab. Remote images and trusted senders are on Privacy, with a link here;
+ * list, delete and swipe rows live on the Message list page.
  */
 export function ReadingSettings() {
   const t = useTranslations('settings.email_behavior');
   const tPage = useTranslations('settings.reading_page');
-  const [showTrustedModal, setShowTrustedModal] = useState(false);
-  const { isSettingLocked, isSettingHidden, isFeatureEnabled } = usePolicyStore();
+  const tPane = useTranslations('conversation_pane');
+  // As it applies in this layout: left alone, it follows the layout.
+  const returnToList = useReturnToListAfterAction();
+  const { isSettingLocked, isSettingHidden } = usePolicyStore();
+  // Only where a message can open in a window of its own; the desktop app
+  // has its own switch under its window settings (#1814).
+  const messagePopouts = usePopoutsAvailable('message');
+  const offerDoubleClick = messagePopouts && !hasDesktopWindows() && !isSettingHidden('messageDoubleClick');
 
   const {
     markAsReadDelay,
-    returnToListAfterAction,
+    markReadOnReply,
+    messageDoubleClick,
     mailAttachmentAction,
-    attachmentPosition,
     hideInlineImageAttachments,
     attachmentImagePreviewsEnabled,
     messageSpacing,
-    plainTextFont,
-    externalContentPolicy,
     emailAlwaysLightMode,
-    trustedSenders,
-    trustedSendersAddressBook,
+    alwaysCollapseQuotes,
+    showConversationInReader,
     updateSetting,
   } = useSettingsStore();
-  const { trustedSenderEmails, trustedSendersLoaded, loadTrustedSendersBook } = useContactStore();
-  const client = useAuthStore((state) => state.client);
-
-  // Load the address book so the count reflects the synced senders, not 0.
-  useEffect(() => {
-    if (trustedSendersAddressBook && client && !trustedSendersLoaded) {
-      loadTrustedSendersBook(client);
-    }
-  }, [trustedSendersAddressBook, client, trustedSendersLoaded, loadTrustedSendersBook]);
-
-  const getTrustedSendersCount = () => {
-    const count = trustedSendersAddressBook ? trustedSenderEmails.length : trustedSenders.length;
-    if (count === 0) return t('trusted_senders.count_zero');
-    if (count === 1) return t('trusted_senders.count_one');
-    return t('trusted_senders.count_other', { count });
-  };
 
   return (
     <div className="space-y-8">
@@ -73,12 +62,48 @@ export function ReadingSettings() {
         </SettingItem>
         )}
 
-        <SettingItem label={t('return_to_list_after_action.label')} description={t('return_to_list_after_action.description')}>
+        <SettingItem label={t('mark_read_on_reply.label')} description={t('mark_read_on_reply.description')}>
           <ToggleSwitch
-            checked={returnToListAfterAction}
+            checked={markReadOnReply}
+            onChange={(checked) => updateSetting('markReadOnReply', checked)}
+            testId="settings-mark-read-on-reply"
+          />
+        </SettingItem>
+
+        {offerDoubleClick && (
+        <SettingItem label={t('message_double_click.label')} description={t('message_double_click.description')} locked={isSettingLocked('messageDoubleClick')}>
+          <Select
+            value={messageDoubleClick}
+            onChange={(value) => updateSetting('messageDoubleClick', value as MessageDoubleClick)}
+            options={[
+              { value: 'reading-pane', label: t('message_double_click.reading_pane') },
+              { value: 'new-window', label: t('message_double_click.new_window') },
+            ]}
+          />
+        </SettingItem>
+        )}
+
+        <SettingItem
+          label={t('return_to_list_after_action.label')}
+          description={returnToList.followsLayout
+            ? `${t('return_to_list_after_action.description')} ${tPane('return_to_list_follows_layout')}`
+            : t('return_to_list_after_action.description')}
+        >
+          <ToggleSwitch
+            checked={returnToList.checked}
             onChange={(checked) => updateSetting('returnToListAfterAction', checked)}
           />
         </SettingItem>
+
+        {!isSettingHidden('showConversationInReader') && (
+        <SettingItem label={t('show_conversation.label')} description={t('show_conversation.description')} locked={isSettingLocked('showConversationInReader')}>
+          <ToggleSwitch
+            checked={showConversationInReader}
+            onChange={(checked) => updateSetting('showConversationInReader', checked)}
+            testId="settings-show-conversation"
+          />
+        </SettingItem>
+        )}
       </SettingsSection>
 
       <SettingsSection id="display" title={tPage('sections.display')}>
@@ -96,18 +121,17 @@ export function ReadingSettings() {
         </SettingItem>
         )}
 
-        {!isSettingHidden('plainTextFont') && (
-        <SettingItem label={t('plain_text_font.label')} description={t('plain_text_font.description')} locked={isSettingLocked('plainTextFont')}>
-          <Select
-            value={plainTextFont}
-            onChange={(value) => updateSetting('plainTextFont', value as typeof plainTextFont)}
-            options={[
-              { value: 'mono', label: t('plain_text_font.mono') },
-              { value: 'sans', label: t('plain_text_font.sans') },
-            ]}
-          />
+        {/* The plain text font is part of the font settings on Accessibility. */}
+        <SettingItem label={tPage('plain_text_font_link.label')} description={tPage('plain_text_font_link.description')}>
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent('settings-tab-change', { detail: { tab: 'accessibility', section: 'text' } }))}
+            className="flex items-center gap-2 px-3 py-1.5 bg-muted hover:bg-accent rounded-md transition-colors"
+          >
+            <span className="text-sm text-foreground">{tPage('plain_text_font_link.button')}</span>
+            <ChevronRight className="w-4 h-4 text-muted-foreground" />
+          </button>
         </SettingItem>
-        )}
 
         <SettingItem label={t('always_light_mode.label')} description={t('always_light_mode.description')}>
           <ToggleSwitch
@@ -115,60 +139,21 @@ export function ReadingSettings() {
             onChange={(checked) => updateSetting('emailAlwaysLightMode', checked)}
           />
         </SettingItem>
-      </SettingsSection>
 
-      <SettingsSection id="images" title={tPage('sections.images')} description={tPage('sections.images_description')}>
-        {isFeatureEnabled('externalContentEnabled') && !isSettingHidden('externalContentPolicy') && (
-        <SettingItem label={t('external_content.label')} description={t('external_content.description')} locked={isSettingLocked('externalContentPolicy')}>
-          <Select
-            value={externalContentPolicy}
-            onChange={(value) =>
-              updateSetting('externalContentPolicy', value as 'ask' | 'block' | 'allow')
-            }
-            options={[
-              { value: 'ask', label: t('external_content.ask') },
-              { value: 'block', label: t('external_content.block') },
-              { value: 'allow', label: t('external_content.allow') },
-            ]}
+        {!isSettingHidden('alwaysCollapseQuotes') && (
+        <SettingItem label={t('always_collapse_quotes.label')} description={t('always_collapse_quotes.description')} locked={isSettingLocked('alwaysCollapseQuotes')}>
+          <ToggleSwitch
+            checked={alwaysCollapseQuotes}
+            onChange={(checked) => updateSetting('alwaysCollapseQuotes', checked)}
+            testId="settings-always-collapse-quotes"
           />
         </SettingItem>
         )}
 
-        <SettingItem label={t('trusted_senders.label')} description={t('trusted_senders.description')}>
-          <button
-            onClick={() => setShowTrustedModal(true)}
-            className="flex items-center gap-2 px-3 py-1.5 bg-muted hover:bg-accent rounded-md transition-colors"
-          >
-            <span className="text-sm text-foreground">{getTrustedSendersCount()}</span>
-            <ChevronRight className="w-4 h-4 text-muted-foreground" />
-          </button>
-        </SettingItem>
-
-        <SettingItem nested label={t('trusted_senders.use_address_book_label')} description={t('trusted_senders.use_address_book_description')}>
-          <ToggleSwitch
-            checked={!!trustedSendersAddressBook}
-            onChange={(checked) => updateSetting('trustedSendersAddressBook', checked)}
-          />
-        </SettingItem>
-
-        <TrustedSendersModal
-          isOpen={showTrustedModal}
-          onClose={() => setShowTrustedModal(false)}
-        />
+        <PrivacyLinkRow topic="images" />
       </SettingsSection>
 
       <SettingsSection id="attachments" title={tPage('sections.attachments')}>
-        <SettingItem label={t('attachment_position.label')} description={t('attachment_position.description')}>
-          <Select
-            value={attachmentPosition}
-            onChange={(value) => updateSetting('attachmentPosition', value as 'beside-sender' | 'below-header')}
-            options={[
-              { value: 'beside-sender', label: t('attachment_position.beside-sender') },
-              { value: 'below-header', label: t('attachment_position.below-header') },
-            ]}
-          />
-        </SettingItem>
-
         <SettingItem label={t('attachment_click_action.label')} description={t('attachment_click_action.description')}>
           <Select
             value={mailAttachmentAction}

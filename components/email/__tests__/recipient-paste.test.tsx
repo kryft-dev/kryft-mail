@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import { fireEvent } from '@testing-library/dom';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import React from 'react';
@@ -128,10 +128,14 @@ vi.mock('@/stores/toast-store', () => ({
   toast: { info: () => {}, error: () => {}, success: () => {} },
 }));
 
+// How plugins answer onRecipientChipsChange: at once, unless a test holds the answers back.
+const chipEnrichment = vi.hoisted(() => ({ transform: async (chips: unknown) => chips }));
+
 vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -143,7 +147,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
     getRecipientSuggestions: { call: async () => [] },
     onSend: { call: async () => [] },
     beforeSend: { call: async () => [] },
-    onRecipientChipsChange: { transform: async (chips: unknown) => chips },
+    onRecipientChipsChange: { transform: (chips: unknown) => chipEnrichment.transform(chips) },
   },
   contactHooks: {
     search: { call: async () => [] },
@@ -153,19 +157,16 @@ vi.mock('@/lib/plugin-hooks', () => ({
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/reply-identity', () => ({
-  resolveReplyFrom: () => null,
-  findComposeIdentityId: () => null,
-  findReplyIdentityId: () => null,
-  findDraftIdentityId: () => null,
+  pickAutoFrom: () => ({ kind: 'default' }),
 }));
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
 }));
@@ -239,10 +240,23 @@ describe('RecipientChipInput paste', () => {
     const input = toInput();
     paste(input, '"Alice Smith <alice@x.com>", "Alex Smith <alex@x.com>"');
 
-    // Chips render as "Name (email)" when a display name is present.
-    expect(screen.getByText('Alice Smith (alice@x.com)')).toBeInTheDocument();
-    expect(screen.getByText('Alex Smith (alex@x.com)')).toBeInTheDocument();
+    // A named chip has its address in the tooltip.
+    expect(screen.getByTitle('Alice Smith <alice@x.com>')).toBeInTheDocument();
+    expect(screen.getByTitle('Alex Smith <alex@x.com>')).toBeInTheDocument();
     expect(input.value).toBe('');
+  });
+
+  // "Maximilian Alexander von Hoh…": the chip showed "Name (address)" and
+  // cut both. It shows the name; the address is in the tooltip, and screen
+  // readers still hear it.
+  it('shows the name only on a named chip', () => {
+    render(<EmailComposer initialData={EMPTY_DATA} />);
+    paste(toInput(), 'Maximilian Alexander von Hohenberg <max.hohenberg@example.org>');
+
+    const label = screen.getByTitle('Maximilian Alexander von Hohenberg <max.hohenberg@example.org>');
+    expect(within(label).getByText('Maximilian Alexander von Hohenberg')).toHaveClass('truncate');
+    expect(within(label).queryByText(/max\.hohenberg@example\.org/, { ignore: '.sr-only' })).toBeNull();
+    expect(label.closest('[draggable]')?.textContent).toBe('Maximilian Alexander von Hohenberg (max.hohenberg@example.org)');
   });
 
   it('keeps a `Name <email>` pair as a single named chip', () => {
@@ -250,7 +264,7 @@ describe('RecipientChipInput paste', () => {
     const input = toInput();
     paste(input, 'John Doe <j@x.com>, jane@y.com');
 
-    expect(screen.getByText('John Doe (j@x.com)')).toBeInTheDocument();
+    expect(screen.getByTitle('John Doe <j@x.com>')).toBeInTheDocument();
     expect(screen.getByText('jane@y.com')).toBeInTheDocument();
     expect(input.value).toBe('');
   });
@@ -260,7 +274,7 @@ describe('RecipientChipInput paste', () => {
     const input = toInput();
     paste(input, '"Doe, John" <j@x.com>; bob@z.com');
 
-    expect(screen.getByText('Doe, John (j@x.com)')).toBeInTheDocument();
+    expect(screen.getByTitle('Doe, John <j@x.com>')).toBeInTheDocument();
     expect(screen.getByText('bob@z.com')).toBeInTheDocument();
     expect(input.value).toBe('');
   });
@@ -295,7 +309,7 @@ describe('RecipientChipInput paste', () => {
     const input = toInput();
     paste(input, '"VIP" <vip@x.com>, not-an-email, b@y.com');
 
-    expect(screen.getByText('VIP (vip@x.com)')).toBeInTheDocument();
+    expect(screen.getByTitle('VIP <vip@x.com>')).toBeInTheDocument();
     expect(screen.getByText('b@y.com')).toBeInTheDocument();
     expect(input.value).toBe('not-an-email');
   });
@@ -306,5 +320,25 @@ describe('RecipientChipInput paste', () => {
 
     expect(screen.getByText('x@a.com')).toBeInTheDocument();
     expect(screen.getByText('y@b.com')).toBeInTheDocument();
+  });
+});
+
+describe('recipient chips that plugins decorate', () => {
+  it('keeps a chip removed while the plugins answered for the list that still had it', async () => {
+    const answers: Array<() => void> = [];
+    chipEnrichment.transform = (chips: unknown) => new Promise((resolve) => { answers.push(() => resolve(chips)); });
+    try {
+      render(<EmailComposer initialData={{ ...EMPTY_DATA, to: 'a@x.com, b@y.com' }} />);
+      expect(answers).toHaveLength(1);
+      fireEvent.click(within(screen.getByTestId('recipient-chips-to')).getAllByRole('button', { name: 'recipient_remove_named' })[1]);
+      expect(screen.queryByText('b@y.com')).not.toBeInTheDocument();
+      expect(answers).toHaveLength(2);
+      // The round for the list without b answers first, the one with it last.
+      await act(async () => { answers[1](); answers[0](); await Promise.resolve(); });
+      expect(screen.getByText('a@x.com')).toBeInTheDocument();
+      expect(screen.queryByText('b@y.com')).not.toBeInTheDocument();
+    } finally {
+      chipEnrichment.transform = async (chips: unknown) => chips;
+    }
   });
 });

@@ -3,7 +3,7 @@
 import type { ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import { Input } from "@/components/ui/input";
-import { Trash2, Plus } from "@/components/icons";
+import { Plus, X } from "@/components/icons";
 import type { Calendar, CalendarEvent, CalendarEventAlert } from "@/lib/jmap/types";
 import {
   describeAlert,
@@ -17,7 +17,7 @@ import {
 type CalendarT = ReturnType<typeof useTranslations>;
 
 const selectClass =
-  "rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
+  "rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-hidden";
 
 /** "15 minutes before", plus "by email" for email alerts. */
 export function formatAlertRowLabel(row: Omit<AlertRow, "id">, t: CalendarT): string {
@@ -143,7 +143,7 @@ export function AlertListEditor({ rows, onChange, keptCount = 0, disabled = fals
                 className="p-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-50"
                 aria-label={t("alerts.remove")}
               >
-                <Trash2 className="w-4 h-4" />
+                <X className="w-4 h-4" />
               </button>
             </div>
           ))}

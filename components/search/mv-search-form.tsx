@@ -3,7 +3,7 @@
 import type { ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import type { SearchFilters } from "@/lib/jmap/search-utils";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 
 interface MvSearchFormProps {
   filters: SearchFilters;
@@ -15,7 +15,7 @@ interface MvSearchFormProps {
   folderSelect?: ReactNode;
 }
 
-const FIELD = "w-full h-8 bg-transparent border-0 border-b border-border px-0 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:border-b-2 focus:border-primary";
+const FIELD = "w-full h-8 bg-transparent border-0 border-b border-border px-0 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-b-2 focus:border-primary";
 
 /**
  * Mountain View's advanced search: Gmail's form under the search field, one
@@ -32,12 +32,13 @@ export function MvSearchForm({ filters, onChange, onSearch, onClear, folderSelec
     </label>
   );
 
-  const check = (label: string, value: boolean | null, key: "hasAttachment" | "isStarred" | "isUnread") => (
+  const check = (label: string, value: boolean | null, key: "hasAttachment" | "isStarred" | "isUnread" | "untagged") => (
     <label className="inline-flex items-center gap-3 text-sm text-foreground cursor-pointer">
       <input
         type="checkbox"
         checked={value === true}
-        onChange={(e) => onChange({ [key]: e.target.checked ? true : null })}
+        // `untagged` is a plain yes/no; the others are unset when unchecked.
+        onChange={(e) => onChange({ [key]: e.target.checked ? true : key === "untagged" ? false : null })}
         className="h-4 w-4 rounded-sm accent-[var(--color-primary)]"
       />
       {label}
@@ -65,6 +66,7 @@ export function MvSearchForm({ filters, onChange, onSearch, onClear, folderSelec
             inputMode="numeric"
             className={FIELD}
             placeholder={t("size_min")}
+            aria-label={t("size_min")}
             value={filters.minSizeKb}
             onChange={(e) => onChange({ minSizeKb: e.target.value })}
           />
@@ -74,6 +76,7 @@ export function MvSearchForm({ filters, onChange, onSearch, onClear, folderSelec
             inputMode="numeric"
             className={FIELD}
             placeholder={t("size_max")}
+            aria-label={t("size_max")}
             value={filters.maxSizeKb}
             onChange={(e) => onChange({ maxSizeKb: e.target.value })}
           />
@@ -91,6 +94,7 @@ export function MvSearchForm({ filters, onChange, onSearch, onClear, folderSelec
         {check(t("has_attachment_check"), filters.hasAttachment, "hasAttachment")}
         {check(t("starred"), filters.isStarred, "isStarred")}
         {check(t("unread"), filters.isUnread, "isUnread")}
+        {check(t("no_tags"), filters.untagged, "untagged")}
       </div>
 
       <div className="flex items-center justify-end gap-2 pb-2">

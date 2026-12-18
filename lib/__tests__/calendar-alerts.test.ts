@@ -5,16 +5,20 @@ import {
   getEffectiveAlerts,
   buildAlertKey,
   getPendingAlerts,
+  getPendingTaskAlerts,
+  withOwnAlertIds,
   getCalendarDefaultAlerts,
   offsetToAlertUnit,
   describeAlert,
   alertsToRows,
   rowsToAlerts,
   newAlertRow,
+  computeTaskFireTime,
 } from '../calendar-alerts';
 import type {
   CalendarEvent,
   CalendarEventAlert,
+  CalendarTask,
   Calendar,
 } from '@/lib/jmap/types';
 
@@ -335,6 +339,11 @@ describe('alertsToRows / rowsToAlerts', () => {
     expect(saved.alert1).toBe(kept);
     expect(saved.alert2).toMatchObject({ trigger: { offset: '-PT5M' } });
   });
+
+  it('names new alerts with the prefix and skips taken ids', () => {
+    const saved = rowsToAlerts([newAlertRow(5, 'minutes'), newAlertRow(1, 'hours')], {}, { prefix: 'c-timed-', taken: ['c-timed-1'] });
+    expect(Object.keys(saved)).toEqual(['c-timed-2', 'c-timed-3']);
+  });
 });
 
 describe('buildAlertKey', () => {
@@ -519,5 +528,180 @@ describe('getPendingAlerts', () => {
     const result = getPendingAlerts([event], calendars, new Set(), now);
     expect(result).toHaveLength(1);
     expect(result[0].calendarName).toBeNull();
+  });
+});
+
+// Stalwart 1.0 fills a calendar's default alerts into `alerts` while
+// `useDefaultAlerts` is on, under the default alerts' own ids (for tasks as
+// well). 0.16 copied the defaults into `alerts` once, when the event was
+// created. Either way each alert fires once.
+describe('default alerts filled in by the server', () => {
+  const eventStart = new Date('2026-03-01T10:00:00Z').getTime();
+  const defaults = { 'default-5': makeAlert(), 'default-mail': makeAlert({ action: 'email' }) };
+  const calendars = [makeCalendar({ defaultAlertsWithTime: defaults })];
+
+  it('fires each default alert of an event once on Stalwart 1.0', () => {
+    const event = makeEvent({ useDefaultAlerts: true, alerts: { ...defaults } });
+    const pending = getPendingAlerts([event], calendars, new Set(), eventStart - 5 * 60 * 1000 + 1000);
+    expect(pending.map((p) => p.alertId)).toEqual(['default-5']);
+  });
+
+  it('fires each default alert of an event once on 0.16', () => {
+    // Copied in at create time, under ids of 0.16's own. The copy is what the
+    // server and other clients fire, so it is what fires here too.
+    const event = makeEvent({ useDefaultAlerts: true, alerts: { copied: makeAlert() } });
+    const pending = getPendingAlerts([event], calendars, new Set(), eventStart - 5 * 60 * 1000 + 1000);
+    expect(pending.map((p) => p.alertId)).toEqual(['copied']);
+  });
+
+  it('fires the default alerts filled into a task once on Stalwart 1.0', () => {
+    const task = {
+      id: 'task-1', '@type': 'Task', title: 'Pay rent', calendarIds: { 'cal-1': true },
+      due: '2026-03-01T10:00:00Z', progress: 'needs-action', useDefaultAlerts: true, alerts: { ...defaults },
+    } as unknown as CalendarTask;
+    const pending = getPendingTaskAlerts([task], calendars, new Set(), eventStart - 5 * 60 * 1000 + 1000);
+    expect(pending.map((p) => p.alertId)).toEqual(['default-5']);
+  });
+});
+
+describe('withOwnAlertIds', () => {
+  it('numbers the alerts past the ids that are taken', () => {
+    const [a, b] = [makeAlert({ trigger: { '@type': 'OffsetTrigger', offset: '-PT5M', relativeTo: 'start' } }), makeAlert()];
+    expect(withOwnAlertIds([a, b], ['alert1', 'default-5'])).toEqual({ alert2: a, alert3: b });
+    expect(withOwnAlertIds([], ['alert1'])).toEqual({});
+  });
+});
+
+describe('computeTaskFireTime (#1328)', () => {
+  const task = (start: string | null, due: string | null) => ({ start, due } as CalendarTask);
+  const offset = (relativeTo?: 'start' | 'end') => ({ '@type': 'OffsetTrigger' as const, offset: '-PT5M', ...(relativeTo ? { relativeTo } : {}) }) as Parameters<typeof computeTaskFireTime>[1];
+  const at = (s: string) => new Date(s).getTime();
+
+  it('counts a start-relative alert from the start', () => {
+    expect(computeTaskFireTime(task('2026-10-23T20:00:00Z', '2026-10-23T20:15:00Z'), offset('start'))).toBe(at('2026-10-23T19:55:00Z'));
+  });
+
+  it('treats a missing relativeTo as start, as Stalwart sends it', () => {
+    expect(computeTaskFireTime(task('2026-10-23T20:00:00Z', '2026-10-23T20:15:00Z'), offset())).toBe(at('2026-10-23T19:55:00Z'));
+  });
+
+  it('counts an end-relative alert from the due time', () => {
+    expect(computeTaskFireTime(task('2026-10-23T20:00:00Z', '2026-10-23T20:15:00Z'), offset('end'))).toBe(at('2026-10-23T20:10:00Z'));
+  });
+
+  it('falls back to the due time when the task has no start', () => {
+    expect(computeTaskFireTime(task(null, '2026-10-23T20:15:00Z'), offset('start'))).toBe(at('2026-10-23T20:10:00Z'));
+    expect(computeTaskFireTime(task(null, null), offset('start'))).toBeNull();
+  });
+});
+
+describe('computeTaskFireTime time zones', () => {
+  const trigger = {
+    '@type': 'OffsetTrigger' as const,
+    offset: 'PT0S',
+    relativeTo: 'end' as const,
+  };
+
+  it.each([
+    ['2027-01-15T14:00:00', 'Etc/UTC', '2027-01-15T14:00:00Z'],
+    ['2027-07-15T13:00:00', 'Etc/UTC', '2027-07-15T13:00:00Z'],
+    ['2027-01-15T15:00:00', 'Europe/Berlin', '2027-01-15T14:00:00Z'],
+    ['2027-07-15T15:00:00', 'Europe/Berlin', '2027-07-15T13:00:00Z'],
+    ['2027-01-15T15:00:00', null, '2027-01-15T14:00:00Z'],
+    ['2027-07-15T15:00:00', null, '2027-07-15T13:00:00Z'],
+    ['2027-07-15T15:00:00', 'W. Europe Standard Time', '2027-07-15T13:00:00Z'],
+    ['2027-07-15T13:00:00Z', null, '2027-07-15T13:00:00Z'],
+    ['2027-07-15T15:00:00+02:00', null, '2027-07-15T13:00:00Z'],
+  ])('resolves %s in %s to the correct instant', (due, timeZone, expected) => {
+    const task = {
+      due,
+      timeZone,
+      start: null,
+      showWithoutTime: false,
+    } as CalendarTask;
+
+    expect(computeTaskFireTime(task, trigger, 'Europe/Berlin'))
+      .toBe(Date.parse(expected));
+  });
+
+  it('applies the alert offset to the absolute due time', () => {
+    const task = {
+      due: '2027-07-15T13:00:00',
+      timeZone: 'Etc/UTC',
+      showWithoutTime: false,
+    } as CalendarTask;
+
+    expect(computeTaskFireTime(task, {
+      ...trigger,
+      offset: '-PT15M',
+    }, 'Europe/Berlin'))
+      .toBe(Date.parse('2027-07-15T12:45:00Z'));
+  });
+
+  it('resolves start-relative alerts in the task time zone', () => {
+    const task = {
+      start: '2027-07-15T14:00:00',
+      due: '2027-07-15T15:00:00',
+      timeZone: 'Europe/Berlin',
+      showWithoutTime: false,
+    } as CalendarTask;
+
+    expect(computeTaskFireTime(task, {
+      ...trigger,
+      relativeTo: 'start',
+      offset: '-PT15M',
+    }, 'Europe/Berlin'))
+      .toBe(Date.parse('2027-07-15T11:45:00Z'));
+  });
+
+  it('does not convert an absolute trigger', () => {
+    const task = {
+      due: '2027-07-15T15:00:00',
+      timeZone: 'Europe/Berlin',
+    } as CalendarTask;
+
+    expect(computeTaskFireTime(task, {
+      '@type': 'AbsoluteTrigger',
+      when: '2027-07-15T10:00:00Z',
+    }, 'Europe/Berlin'))
+      .toBe(Date.parse('2027-07-15T10:00:00Z'));
+  });
+});
+
+describe('task alerts across browser DST transitions', () => {
+  it('preserves UTC wall-clock fields during a browser DST gap', () => {
+    const task = {
+      due: '2027-03-28T02:30:00',
+      timeZone: 'Etc/UTC',
+      showWithoutTime: false,
+    } as CalendarTask;
+
+    expect(computeTaskFireTime(task, {
+      '@type': 'OffsetTrigger',
+      offset: 'PT0S',
+      relativeTo: 'end',
+    }, 'Europe/Berlin'))
+      .toBe(Date.parse('2027-03-28T02:30:00Z'));
+  });
+});
+
+// "1 day before" is a calendar day in the event's zone, as event ends are: on
+// the day after a clock change it fired an hour off. (#2126)
+describe('an alert days before an event across a clock change', () => {
+  // Berlin goes from CET to CEST at 2:00 on 29 March 2026.
+  const event = {
+    id: 'e1', start: '2026-03-29T09:00:00', utcStart: '2026-03-29T07:00:00Z', timeZone: 'Europe/Berlin', duration: 'PT1H',
+  } as unknown as CalendarEvent;
+  const before = (offset: string) => ({ '@type': 'OffsetTrigger', offset, relativeTo: 'start' }) as const;
+
+  it('fires at the same wall-clock time the day before', () => {
+    // 9:00 CET on 28 March = 08:00 UTC, 23 hours earlier, not 24.
+    expect(new Date(computeFireTime(event, before('-P1D'))!).toISOString()).toBe('2026-03-28T08:00:00.000Z');
+    expect(new Date(computeFireTime(event, before('-P1DT1H'))!).toISOString()).toBe('2026-03-28T07:00:00.000Z');
+  });
+
+  it('keeps hours and minutes as elapsed time', () => {
+    expect(new Date(computeFireTime(event, before('-PT24H'))!).toISOString()).toBe('2026-03-28T07:00:00.000Z');
+    expect(new Date(computeFireTime(event, before('-PT15M'))!).toISOString()).toBe('2026-03-29T06:45:00.000Z');
   });
 });

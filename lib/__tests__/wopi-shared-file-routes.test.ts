@@ -70,14 +70,14 @@ function editorCall(data: { url: string; accessToken: string }) {
   return { documentId, token: `access_token=${encodeURIComponent(data.accessToken)}` };
 }
 
-// The shared node as Stalwart 0.16.23 reports it to the user it is shared with.
-let node: { id: string; name: string; type: string; blobId: string; size: number; modified: string; myRights: Record<string, boolean> };
-let setCalls: Array<{ accountId: string; update: Record<string, { blobId: string }> }>;
+// The shared node as Stalwart reports it to the user it is shared with.
+let node: { id: string; name: string; '@type': string; mediaType: string; blobId: string; size: number; modified: string; myRights: Record<string, boolean> };
+let setCalls: Array<{ accountId: string; update: Record<string, { blobId: string; modified?: null }> }>;
 
 beforeEach(() => {
   vi.clearAllMocks();
   node = {
-    id: 'b', name: 'new-file.docx', type: DOCX, blobId: 'Gshared', size: 10, modified: '2026-09-26T20:00:00Z',
+    id: 'b', name: 'new-file.docx', '@type': 'File', mediaType: DOCX, blobId: 'Gshared', size: 10, modified: '2026-09-26T20:00:00Z',
     myRights: { mayRead: true, mayRename: true, mayModifyContent: true },
   };
   setCalls = [];
@@ -175,7 +175,7 @@ describe('WOPI on a file shared with the user (#1094)', () => {
     const [uploadUrl, uploadInit] = (fetchJmapServer as Mock).mock.calls[0];
     expect(uploadInit.method).toBe('POST');
     expect(uploadUrl).toContain(`/jmap/upload/${OWN}/`);
-    expect(setCalls).toEqual([{ accountId: OWNER, update: { b: { blobId: `upload-${OWN}-1` } } }]);
+    expect(setCalls).toEqual([{ accountId: OWNER, update: { b: { blobId: `upload-${OWN}-1`, modified: null } } }]);
   });
 
   it('shares one editor session with the owner opening the same file', async () => {

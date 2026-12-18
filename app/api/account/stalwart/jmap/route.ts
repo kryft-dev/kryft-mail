@@ -3,8 +3,14 @@ import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
 import { logger } from '@/lib/logger';
 import { configManager } from '@/lib/admin/config-manager';
 import { getStalwartCredentials } from '@/lib/stalwart/credentials';
+import { loginClientAddress } from '@/lib/auth/client-address';
 import { JmapRedirectError, fetchJmapSession, postJmap, rebaseApiUrl } from '@/lib/stalwart/jmap-api';
 import { DisallowedUrlError } from '@/lib/security/url-guard';
+import { UpstreamBodyTooLargeError, readTextCapped } from '@/lib/security/capped-body';
+import { notAuthenticated } from '@/lib/api/responses';
+
+/** Large JMAP answers pass through (logs, principal lists); a server streaming without end does not. */
+const MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
 
 /**
  * POST /api/account/stalwart/jmap
@@ -14,7 +20,7 @@ import { DisallowedUrlError } from '@/lib/security/url-guard';
  *
  * Body: standard JMAP request `{ using: string[], methodCalls: [...] }`
  *
- * In Stalwart 0.16 all management operations (password change, app
+ * In Stalwart all management operations (password change, app
  * passwords, API keys, account settings, etc.) are exposed as JMAP
  * methods under the `x:` namespace on the same endpoint.
  */
@@ -37,13 +43,11 @@ export async function POST(request: NextRequest) {
 
   try {
     const creds = await getStalwartCredentials(request);
-    if (!creds) {
-      return NextResponse.json({ error: 'Not authenticated' }, { status: 401 });
-    }
+    if (!creds) return notAuthenticated();
 
     const body = await request.text();
 
-    const fetchOptions = { trusted: creds.trusted };
+    const fetchOptions = { trusted: creds.trusted, clientIp: loginClientAddress(request) };
     const directUrl = `${creds.serverUrl}/jmap/`;
     let response = await postJmap(directUrl, creds.authHeader, body, fetchOptions);
 
@@ -65,7 +69,7 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const responseText = await response.text();
+    const responseText = await readTextCapped(response, MAX_RESPONSE_BYTES);
     return new NextResponse(responseText, {
       status: response.status,
       headers: { 'Content-Type': response.headers.get('Content-Type') || 'application/json' },
@@ -78,6 +82,10 @@ export async function POST(request: NextRequest) {
     if (error instanceof DisallowedUrlError) {
       logger.warn('Stalwart JMAP passthrough refused non-public server address', { error: error.message });
       return NextResponse.json({ error: 'JMAP server address is not allowed' }, { status: 502 });
+    }
+    if (error instanceof UpstreamBodyTooLargeError) {
+      logger.warn('Stalwart JMAP passthrough response too large', { maxBytes: error.maxBytes });
+      return NextResponse.json({ error: 'JMAP server response is too large' }, { status: 502 });
     }
     // `fetch failed` from undici is too generic to debug — the real reason
     // (ENOTFOUND, ECONNREFUSED, self-signed TLS, …) lives on `error.cause`.

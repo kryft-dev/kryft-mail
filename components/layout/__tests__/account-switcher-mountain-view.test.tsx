@@ -59,8 +59,9 @@ describe('AccountSwitcher under Mountain View', () => {
 
     const row = screen.getByTestId('account-option');
     expect(row.getAttribute('style') ?? '').not.toMatch(/border/);
-    // Tailwind's `hidden`: jsdom has no style sheet to compute visibility from.
-    expect(within(row).getByText('mail.example.com').closest('.hidden')).not.toBeNull();
+    // Not drawn at all now (settings-14): the server line is only for an
+    // account in trouble or for two accounts with one address.
+    expect(within(row).queryByText('mail.example.com')).toBeNull();
   });
 
   it('keeps the server line for an account in trouble', () => {
@@ -91,6 +92,19 @@ describe('AccountSwitcher under Mountain View', () => {
     expect(document.querySelector('[data-mv-account-popover]')).toBeNull();
   });
 
+  it('offers sign-in again instead of cached unread counts for an unrestorable account', () => {
+    useAccountStore.setState({ accounts: [account('a'), account('b', { awaitingSignIn: true, isConnected: false })] } as never);
+    const switchAccount = vi.spyOn(useAuthStore.getState(), 'switchAccount').mockResolvedValue();
+    render(<AccountSwitcher variant="header" />);
+    openPopover();
+    const row = screen.getByTestId('account-option');
+    expect(within(row).getByText('sign_in_again')).toBeInTheDocument();
+    expect(within(row).queryByText('5')).toBeNull();
+    fireEvent.click(row);
+    expect(switchAccount).toHaveBeenCalledWith('b');
+    switchAccount.mockRestore();
+  });
+
   it('puts the unread waiting in the other account next to it', () => {
     render(<AccountSwitcher variant="header" />);
     openPopover();
@@ -119,13 +133,17 @@ describe('AccountSwitcher under Mountain View', () => {
     expect(screen.queryByTestId('all-inboxes')).toBeNull();
   });
 
-  it('leaves the default layout listing every account, unread-free', () => {
+  // With several accounts the default layout shows the unread of each too
+  // (usability test 2026-11-04, mail-6): before, it listed them without.
+  it('leaves the default layout listing every account, each with its unread', () => {
     useSettingsStore.setState({ interfaceLayout: 'default' } as never);
     render(<AccountSwitcher variant="header" onSelectAllInboxes={vi.fn()} />);
     openPopover();
 
-    expect(screen.getAllByTestId('account-option')).toHaveLength(2);
+    const options = screen.getAllByTestId('account-option');
+    expect(options).toHaveLength(2);
     expect(screen.queryByTestId('all-inboxes')).toBeNull();
-    expect(screen.queryByText('5')).toBeNull();
+    expect(within(options[0]).getByText('3')).toBeInTheDocument();
+    expect(within(options[1]).getByText('5')).toBeInTheDocument();
   });
 });

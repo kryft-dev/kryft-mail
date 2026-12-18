@@ -20,6 +20,19 @@ describe("mailtoComposerDraft", () => {
     expect(draft.plainTextMode).toBe(false);
   });
 
+  it("carries the link's parameters for plugins, and none when it had none", () => {
+    const linkParams = { "x-akte-case": "01/2026" };
+    expect(mailtoComposerDraft({ ...base, linkParams }, false).linkParams).toEqual(linkParams);
+    expect(mailtoComposerDraft(base, false)).not.toHaveProperty("linkParams");
+  });
+
+  it("carries a link's In-Reply-To and References as the threading headers (#1732)", () => {
+    const draft = mailtoComposerDraft({ ...base, inReplyTo: ["p@x.org"], references: ["r@x.org", "p@x.org"] }, false);
+    expect(draft.inReplyTo).toEqual(["p@x.org"]);
+    expect(draft.references).toEqual(["r@x.org", "p@x.org"]);
+    expect(mailtoComposerDraft(base, false)).not.toHaveProperty("inReplyTo");
+  });
+
   it("carries a plugin's uploaded attachments", () => {
     const attachments = [{ blobId: "b1", name: "a.pdf", type: "application/pdf", size: 10 }];
     expect(mailtoComposerDraft({ ...base, attachments }, false).attachments).toEqual(attachments);

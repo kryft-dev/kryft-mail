@@ -96,6 +96,8 @@ vi.mock('@/stores/settings-store', () => {
     // The default position: replies/forwards get the signature appended at
     // send time rather than embedded above the quote.
     signaturePosition: 'below_quote',
+    signatureNewMailEnabled: true,
+    signatureReplyForwardEnabled: true,
     signatureSeparatorEnabled: true,
     requestReadReceiptDefault: false,
     addTrustedSender: () => {},
@@ -141,6 +143,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -168,8 +171,10 @@ vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtmlForDisplay: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
   sanitizePluginBodyHtml: (v: string) => v,
+}));
+vi.mock('@/lib/html-escape', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/html-escape')>()),
   escapeHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/email-threading', () => ({

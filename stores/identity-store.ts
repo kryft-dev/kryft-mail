@@ -19,6 +19,13 @@ interface IdentityStore {
   identities: Identity[];
   selectedIdentityId: string | null;
   preferredPrimaryId: string | null;
+  /**
+   * The account (AccountEntry.id) `preferredPrimaryId` was chosen for.
+   * Identity ids are short and repeat across accounts ("b", "c"), so the
+   * value means nothing for another account (#1644). null for a value kept
+   * from before this was recorded.
+   */
+  preferredPrimaryAccountId: string | null;
   isLoading: boolean;
   error: string | null;
 
@@ -31,7 +38,7 @@ interface IdentityStore {
   updateIdentityLocal: (identityId: string, updates: Partial<Identity>) => void;
   removeIdentity: (identityId: string) => void;
   selectIdentity: (identityId: string | null) => void;
-  setPreferredPrimary: (identityId: string | null) => void;
+  setPreferredPrimary: (identityId: string | null, accountId?: string | null) => void;
   setLoading: (loading: boolean) => void;
   setError: (error: string | null) => void;
   clearIdentities: () => void;
@@ -49,6 +56,7 @@ export const useIdentityStore = create<IdentityStore>()(
       identities: [],
       selectedIdentityId: null,
       preferredPrimaryId: null,
+      preferredPrimaryAccountId: null,
       isLoading: false,
       error: null,
       subAddress: {
@@ -85,7 +93,10 @@ export const useIdentityStore = create<IdentityStore>()(
 
       selectIdentity: (identityId) => set({ selectedIdentityId: identityId }),
 
-      setPreferredPrimary: (identityId) => set({ preferredPrimaryId: identityId }),
+      setPreferredPrimary: (identityId, accountId = null) => set({
+        preferredPrimaryId: identityId,
+        preferredPrimaryAccountId: identityId ? accountId : null,
+      }),
 
       setLoading: (loading) => set({ isLoading: loading }),
 
@@ -145,6 +156,7 @@ export const useIdentityStore = create<IdentityStore>()(
       partialize: (state) => ({
         subAddress: state.subAddress,
         preferredPrimaryId: state.preferredPrimaryId,
+        preferredPrimaryAccountId: state.preferredPrimaryAccountId,
       }),
     }
   )
@@ -155,7 +167,7 @@ function identitySetKey(identities: Identity[]): string {
   return JSON.stringify(identities.map((i) => JSON.stringify(i)).sort());
 }
 
-export interface IdentityInput {
+interface IdentityInput {
   name: string;
   email: string;
   replyTo?: EmailAddress[] | null;
@@ -182,7 +194,7 @@ export async function createIdentityWithHooks(client: IJMAPClient, data: Identit
 export async function updateIdentityWithHooks(
   client: IJMAPClient,
   identity: Identity,
-  updates: Omit<IdentityInput, 'email'>,
+  updates: Partial<Omit<IdentityInput, 'email'>>,
 ): Promise<boolean> {
   const next = identityToView({ ...identity, ...updates } as Identity);
   if (!(await identityHooks.onBeforeIdentityChange.intercept({ identityId: identity.id, change: 'update', identity: next }))) {
@@ -190,6 +202,22 @@ export async function updateIdentityWithHooks(
   }
   await client.updateIdentity(identity.id, updates);
   void identityHooks.onIdentityUpdate.emit(next);
+  return true;
+}
+
+/**
+ * Change some fields of one identity (the Account page's name, a signature
+ * on Composing) and keep the local list in step, without reloading every
+ * identity. Callers then run the auth store's syncIdentities so the From
+ * line and the account switcher follow.
+ */
+export async function saveIdentityChanges(
+  client: IJMAPClient,
+  identity: Identity,
+  updates: Partial<Omit<IdentityInput, 'email'>>,
+): Promise<boolean> {
+  if (!(await updateIdentityWithHooks(client, identity, updates))) return false;
+  useIdentityStore.getState().updateIdentityLocal(identity.id, updates as Partial<Identity>);
   return true;
 }
 

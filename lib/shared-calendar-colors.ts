@@ -53,3 +53,52 @@ export function pickUnusedCalendarColor(usedColors: Iterable<string>): string {
   const pool = available.length > 0 ? available : CALENDAR_COLORS;
   return pool[Math.floor(Math.random() * pool.length)];
 }
+
+/**
+ * Pick an unused palette color for every shared calendar that has neither a
+ * color from the server nor a local override, so several of them don't
+ * collide on the default color. A shared calendar the server gives a color
+ * keeps it until the viewer picks their own (#1414). Returns only the new
+ * overrides, keyed by sharedCalendarColorKey().
+ */
+export function autoAssignSharedCalendarColors(
+  calendars: Calendar[],
+  overrides: Record<string, string>,
+): Record<string, string> {
+  // Seed "used" with every color already on screen: personal and server
+  // colors plus the existing shared overrides.
+  const used = new Set<string>();
+  for (const c of calendars) {
+    if (c.color) used.add(c.color.toLowerCase());
+  }
+  for (const color of Object.values(overrides)) {
+    if (color) used.add(color.toLowerCase());
+  }
+  const assigned: Record<string, string> = {};
+  for (const cal of calendars) {
+    if (!cal.isShared || cal.color) continue;
+    const key = sharedCalendarColorKey(cal);
+    if (overrides[key] || assigned[key]) continue;
+    const color = pickUnusedCalendarColor(used);
+    used.add(color.toLowerCase());
+    assigned[key] = color;
+  }
+  return assigned;
+}
+
+/**
+ * Each shared calendar in the viewer's local colour, when one is set (#345).
+ * The server's colour stays next to it for the sidebar's reset. Events with a
+ * colour of their own keep it (see getEventColor).
+ */
+export function withSharedCalendarColors(
+  calendars: Calendar[],
+  sharedCalendarColors: Record<string, string>,
+): Calendar[] {
+  return calendars.map((cal) => {
+    if (!cal.isShared) return cal;
+    const override = sharedCalendarColors[sharedCalendarColorKey(cal)];
+    if (!override) return cal;
+    return { ...cal, color: override, serverColor: cal.color };
+  });
+}

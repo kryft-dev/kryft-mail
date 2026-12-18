@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { JMAPClient, RescheduleRestoredError } from '../jmap/client';
+import { JMAPClient } from '../jmap/client';
+import { RescheduleRestoredError } from '../jmap/reschedule-error';
 
 function createClient(): JMAPClient {
   const client = new JMAPClient('https://jmap.example.com', 'user@example.com', 'pass');
@@ -55,7 +56,7 @@ interface CapturedRequest {
  * Mailbox/get → Identity/get → Email/set + EmailSubmission/set.
  * Returns the captured request bodies for assertions.
  */
-function mockSendEmailFlow(draftsId = 'mb-drafts', sentId = 'mb-sent') {
+function mockSendEmailFlow(draftsId = 'mb-drafts', sentId = 'mb-sent', filing?: Record<string, unknown>, submission: Record<string, unknown> = {}) {
   const captured: CapturedRequest[] = [];
   const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
@@ -90,7 +91,9 @@ function mockSendEmailFlow(draftsId = 'mb-drafts', sentId = 'mb-sent') {
       payload = {
         methodResponses: [
           ['Email/set', { created: { [Object.keys((captured[callIdx].methodCalls[0][1] as { create: Record<string, unknown> }).create)[0]]: { id: 'sent-id-1' } } }, '0'],
-          ['EmailSubmission/set', { created: { '1': { id: 'sub-1', sendAt: '2026-05-08T18:00:00Z' } } }, '1'],
+          ['EmailSubmission/set', { created: { '1': { id: 'sub-1', sendAt: '2026-05-08T18:00:00Z', ...submission } } }, '1'],
+          // The implicit Email/set of onSuccessUpdateEmail, when a test scripts one.
+          ...(filing ? [['Email/set', filing, '1']] : []),
         ],
       };
     }
@@ -254,7 +257,7 @@ describe('JMAPClient.rescheduleEmailSubmission (#1308)', () => {
    * turn; 'reject' means the server refuses it with invalidProperties on
    * emailId, like a server that allows one active submission per Email.
    */
-  function scriptServer(client: JMAPClient, opts: { cancel?: 'ok' | 'fail'; creates: Array<'ok' | 'reject'> }) {
+  function scriptServer(client: JMAPClient, opts: { cancel?: 'ok' | 'fail'; creates: Array<'ok' | 'reject'>; envelope?: Record<string, unknown> }) {
     enableDelayedSend(client);
     vi.spyOn(client, 'getMailboxes').mockResolvedValue([
       { id: 'mb-drafts', name: 'Drafts', role: 'drafts' },
@@ -271,12 +274,18 @@ describe('JMAPClient.rescheduleEmailSubmission (#1308)', () => {
           return { methodResponses: [[method, { list: [{ id: 'identity-1', email: 'user@example.com' }] }, '0']] };
         }
         if (method === 'EmailSubmission/get') {
-          return { methodResponses: [[method, { list: [{ id: 'sub-old', sendAt: originalSendAt, envelope: { rcptTo: [{ email: 'rcpt@example.com' }] } }] }, '0']] };
+          // Only the properties asked for, as the servers answer.
+          const wanted = (args.properties as string[] | undefined) ?? ['identityId', 'sendAt', 'envelope'];
+          const record: Record<string, unknown> = { id: 'sub-old', identityId: 'identity-1', sendAt: originalSendAt, envelope: opts.envelope ?? { rcptTo: [{ email: 'rcpt@example.com' }] } };
+          return { methodResponses: [[method, { list: [Object.fromEntries(Object.entries(record).filter(([key]) => key === 'id' || wanted.includes(key)))] }, '0']] };
         }
         if (method === 'EmailSubmission/set' && args.update) {
           return opts.cancel === 'fail'
             ? { methodResponses: [[method, { notUpdated: { 'sub-old': { type: 'cannotUnsend' } } }, '0']] }
             : { methodResponses: [[method, { updated: { 'sub-old': null } }, '0']] };
+        }
+        if (method === 'EmailSubmission/set' && args.destroy) {
+          return { methodResponses: [[method, { destroyed: args.destroy }, '0']] };
         }
         if (method === 'EmailSubmission/set' && args.create) {
           const outcome = opts.creates[createCount++];
@@ -290,7 +299,8 @@ describe('JMAPClient.rescheduleEmailSubmission (#1308)', () => {
         }
         throw new Error(`unexpected call ${method}`);
       });
-    const submissionSets = () => calls.filter(c => c.method === 'EmailSubmission/set');
+    // Without the destroy of a canceled record.
+    const submissionSets = () => calls.filter(c => c.method === 'EmailSubmission/set' && !c.args.destroy);
     return { calls, submissionSets };
   }
 
@@ -311,6 +321,48 @@ describe('JMAPClient.rescheduleEmailSubmission (#1308)', () => {
     // onSuccessUpdateEmail at cancel, the cancel just put it back in Drafts.
     expect(create.onSuccessUpdateEmail?.['#replacement']).toEqual({ mailboxIds: { 'mb-sent': true }, 'keywords/$draft': null });
     expect(result).toMatchObject({ scheduled: true, emailSubmissionId: 'sub-new-1' });
+  });
+
+  // The undo toast's "Send now" passes the composer's identity, an id in the
+  // login's own account. A group identity's message is submitted in the group
+  // account, where that id names nothing (Stalwart 1.0: "Identity not found")
+  // or another identity, and the message dropped out of the schedule.
+  it('submits the replacement with the identity of the original submission', async () => {
+    const client = createClient();
+    const { calls, submissionSets } = scriptServer(client, { creates: ['ok'] });
+
+    await client.rescheduleEmailSubmission('sub-old', 'email-1', 'own-identity-of-group-address', inTenMinutes());
+
+    const create = submissionSets().find(c => c.args.create)?.args.create as Record<string, { identityId: string }>;
+    expect(create.replacement.identityId).toBe('identity-1');
+    expect(calls.find(c => c.method === 'Identity/get')?.args.ids).toEqual(['identity-1']);
+  });
+
+  // #1987: Send now dropped the delivery status notification the message asked for.
+  it('keeps the envelope parameters of the original, with only the hold changed', async () => {
+    const client = createClient();
+    const { submissionSets } = scriptServer(client, {
+      creates: ['ok'],
+      envelope: {
+        mailFrom: { email: 'user@example.com', parameters: { HOLDFOR: '30', RET: 'HDRS', REQUIRETLS: null } },
+        rcptTo: [
+          { email: 'rcpt@example.com', parameters: { NOTIFY: 'SUCCESS,FAILURE,DELAY' } },
+          { email: 'other@example.com', parameters: null },
+        ],
+      },
+    });
+
+    await client.rescheduleEmailSubmission('sub-old', 'email-1', 'identity-1', inTenMinutes());
+
+    const envelope = (submissionSets().find(c => c.args.create)?.args as unknown as { create: { replacement: { envelope: Record<string, unknown> } } }).create.replacement.envelope;
+    expect(envelope.rcptTo).toEqual([
+      { email: 'rcpt@example.com', parameters: { NOTIFY: 'SUCCESS,FAILURE,DELAY' } },
+      { email: 'other@example.com' },
+    ]);
+    const mailFrom = envelope.mailFrom as { email: string; parameters: Record<string, string | null> };
+    expect(mailFrom.email).toBe('user@example.com');
+    expect(mailFrom.parameters).toMatchObject({ RET: 'HDRS', REQUIRETLS: null });
+    expect(Number(mailFrom.parameters.HOLDFOR)).toBeGreaterThan(500);
   });
 
   it('changes nothing when the original cannot be canceled', async () => {
@@ -404,6 +456,56 @@ describe('JMAPClient post-send mailbox filing', () => {
     expect(patch.mailboxIds).toEqual({ e: true });
   });
 
+  // bulwarkmail/legacy-proxy#65: its Gmail backend files a held send in Sent
+  // only when the message goes out, and refuses the filing until then.
+  it('does not warn about a leftover draft when a held send has its filing deferred', async () => {
+    const description = 'Gmail files the message in Sent when it is actually sent; it stays a draft until then';
+    const refused = { notUpdated: { 'sent-id-1': { type: 'forbidden', description } } };
+    const send = (client: JMAPClient, delayedUntil?: string) => client.sendEmail(
+      ['recipient@example.com'], 'subject', 'body',
+      undefined, undefined, 'identity-1', 'user@example.com',
+      undefined, undefined, undefined, undefined,
+      undefined,
+      undefined,
+      delayedUntil,
+    );
+    const later = () => new Date(Date.now() + 60_000).toISOString();
+    const pending = { undoStatus: 'pending' };
+    const heldClient = () => {
+      const client = createClient();
+      enableDelayedSend(client);
+      return client;
+    };
+
+    mockSendEmailFlow(undefined, undefined, refused, pending);
+    expect((await send(heldClient(), later())).filingError).toBeUndefined();
+
+    // A server that doesn't report the submission as pending, or refuses for
+    // another reason, still gets the warning.
+    vi.restoreAllMocks();
+    mockSendEmailFlow(undefined, undefined, refused, { undoStatus: 'final' });
+    expect((await send(heldClient(), later())).filingError).toBe(description);
+    vi.restoreAllMocks();
+    mockSendEmailFlow(undefined, undefined, { notUpdated: { 'sent-id-1': { type: 'invalidProperties', description } } }, pending);
+    expect((await send(heldClient(), later())).filingError).toBe(description);
+
+    // Sent right away, the same refusal leaves the copy in Drafts.
+    vi.restoreAllMocks();
+    mockSendEmailFlow(undefined, undefined, refused, pending);
+    expect((await send(createClient())).filingError).toBe(description);
+
+    // Stalwart files a held send at once, so a refusal there is a real one.
+    vi.restoreAllMocks();
+    const stalwart = heldClient();
+    Object.assign(
+      (stalwart as unknown as { session: { accounts: Record<string, { accountCapabilities: Record<string, unknown> }> } })
+        .session.accounts['submission-account-1'].accountCapabilities,
+      { 'urn:stalwart:jmap': {}, 'urn:ietf:params:jmap:principals:owner': {} },
+    );
+    mockSendEmailFlow(undefined, undefined, refused, pending);
+    expect((await send(stalwart, later())).filingError).toBe(description);
+  });
+
   it('restoreEmailToDraft places the message in Drafts only via a full mailboxIds replacement', async () => {
     const client = createClient();
     let capturedUpdate: Record<string, unknown> | undefined;
@@ -423,5 +525,35 @@ describe('JMAPClient post-send mailbox filing', () => {
     expect(Object.keys(capturedUpdate!).some(key => key.startsWith('mailboxIds/'))).toBe(false);
     expect(capturedUpdate!.mailboxIds).toEqual({ '0': true });
     expect(capturedUpdate!['keywords/$draft']).toBe(true);
+  });
+
+  // Mail sent from a group identity lives in the group's account (Stalwart 1.0
+  // and 0.16.23 alike), and ids repeat across accounts: restoring it in the own
+  // account moved an unrelated message there into Drafts.
+  it('restoreEmailToDraft updates the message in the account it was sent from', async () => {
+    const client = createClient();
+    const calls: Array<Record<string, unknown>> = [];
+    vi.spyOn(client as unknown as { request: JMAPClient['request'] }, 'request')
+      .mockImplementation(async (methodCalls) => {
+        calls.push(methodCalls[0][1] as Record<string, unknown>);
+        return { methodResponses: [['Email/set', { updated: { eaaaaab: null } }, '0']] };
+      });
+
+    await client.restoreEmailToDraft('eaaaaab', 'd', 'e', 'c');
+    await client.restoreEmailToDraft('eaaaaab', 'd', 'e');
+
+    expect(calls.map(call => call.accountId)).toEqual(['c', 'account-1']);
+    expect(calls[0].update).toEqual({ eaaaaab: { mailboxIds: { d: true }, 'keywords/$draft': true, 'keywords/$seen': true } });
+  });
+
+  it('restoreEmailToDraft fails when the server refuses the call or the message', async () => {
+    const client = createClient();
+    const request = vi.spyOn(client as unknown as { request: JMAPClient['request'] }, 'request');
+    // The whole call refused, e.g. access to the group account taken away.
+    request.mockResolvedValueOnce({ methodResponses: [['error', { type: 'forbidden', description: 'You do not have access to account c' }, '0']] });
+    request.mockResolvedValueOnce({ methodResponses: [['Email/set', { notUpdated: { eaaaaab: { type: 'notFound' } } }, '0']] });
+
+    await expect(client.restoreEmailToDraft('eaaaaab', 'd', 'e', 'c')).rejects.toMatchObject({ jmapType: 'forbidden' });
+    await expect(client.restoreEmailToDraft('eaaaaab', 'd', 'e', 'c')).rejects.toMatchObject({ jmapType: 'notFound', jmapSetError: true });
   });
 });

@@ -1,7 +1,6 @@
-import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { logger } from '@/lib/logger';
+import { getStore } from '@/lib/shared-store';
+import { jsonStateDoc, stateCollection } from '@/lib/server/json-state-doc';
 import type { UpdateStatus, VersionCheckStateFile } from './types';
 import { DEFAULT_VERSION_ENDPOINT } from './types';
 
@@ -10,41 +9,35 @@ function getDir(): string {
     path.join(process.cwd(), 'data', 'version-check');
 }
 
-function statePath(): string { return path.join(getDir(), 'state.json'); }
+/**
+ * `state.json` (#1066). Local mode: today's file in the version-check dir.
+ * Shared mode: one state for the deployment, written by the replica that
+ * runs the scheduled check and read by all.
+ */
+export const VERSION_CHECK_COLLECTION = stateCollection(getDir);
 
-const DEFAULTS: VersionCheckStateFile = {
-  endpoint: DEFAULT_VERSION_ENDPOINT,
-  lastCheckedAt: null,
-  lastSuccessAt: null,
-  nextScheduledAt: null,
-  status: null,
-};
+const stateDoc = jsonStateDoc<VersionCheckStateFile>({
+  docs: () => getStore().collection('version-check', VERSION_CHECK_COLLECTION),
+  label: 'version-check',
+  defaults: () => ({
+    endpoint: DEFAULT_VERSION_ENDPOINT,
+    lastCheckedAt: null,
+    lastSuccessAt: null,
+    nextScheduledAt: null,
+    status: null,
+  }),
+  // It holds the last check's result and nothing an admin chose: a state
+  // that doesn't parse starts over, and the next check fills it in again.
+  unreadable: { mode: 'reset' },
+});
 
-export async function ensureDir(): Promise<void> {
-  if (!existsSync(getDir())) await mkdir(getDir(), { recursive: true });
-}
+/** The stored state, or the defaults. Throws StoreUnavailableError when the shared store is down. */
+export const loadState = stateDoc.load;
+export const saveState = stateDoc.save;
 
-export async function loadState(): Promise<VersionCheckStateFile> {
-  await ensureDir();
-  try {
-    const raw = await readFile(statePath(), 'utf8');
-    const parsed = JSON.parse(raw) as Partial<VersionCheckStateFile>;
-    return { ...DEFAULTS, ...parsed };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      logger.warn('version-check: state read failed', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-    return { ...DEFAULTS };
-  }
-}
-
-export async function saveState(state: VersionCheckStateFile): Promise<void> {
-  await ensureDir();
-  const tmp = statePath() + '.tmp';
-  await writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
-  await rename(tmp, statePath());
+/** Change some fields against what is stored now. `change` may run more than once. */
+export async function updateState(change: (state: VersionCheckStateFile) => void): Promise<void> {
+  await stateDoc.update(change);
 }
 
 export function disabledByEnv(): boolean {
@@ -78,6 +71,29 @@ export function isStatusStale(
   return status.current !== current;
 }
 
+/** How many running versions keep their own status (a rolling update runs two). */
+const KEPT_VERSIONS = 4;
+
+/**
+ * The status for the version this replica runs. With a shared store,
+ * replicas on two versions during a rolling update share one state; each
+ * reads the status checked for its own version from `statuses`, so the
+ * banner doesn't come and go as the other version's checks land.
+ */
 export function freshStatus(state: VersionCheckStateFile): UpdateStatus | null {
-  return isStatusStale(state.status) ? null : state.status;
+  if (!isStatusStale(state.status)) return state.status;
+  const own = state.statuses?.[getCurrentVersion()];
+  return own && !isStatusStale(own) ? own : null;
+}
+
+/** `statuses` with `status` added for its version, keeping the newest few. */
+export function withVersionStatus(
+  statuses: Record<string, UpdateStatus> | undefined,
+  status: UpdateStatus,
+): Record<string, UpdateStatus> {
+  const next = { ...(statuses ?? {}), [status.current]: status };
+  const newest = Object.entries(next)
+    .sort(([, a], [, b]) => b.checkedAt.localeCompare(a.checkedAt))
+    .slice(0, KEPT_VERSIONS);
+  return Object.fromEntries(newest);
 }

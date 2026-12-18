@@ -115,6 +115,34 @@ export function findMeetingLink(event: EventPlaces): MeetingLink | null {
   return null;
 }
 
+export interface JoinLink {
+  url: string;
+  /** Set for a link to no service this app knows: say where it goes before anyone clicks. */
+  host: string | null;
+}
+
+/**
+ * The address to offer as Join: web links only, with no user name in them, since what
+ * comes before an @ only looks like the host. An app scheme can start anything on the
+ * machine (ms-msdt:, search-ms:, smb:), and this comes from whoever sent the invitation.
+ */
+export function joinLinkFrom(uri: string): JoinLink | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(uri.trim());
+  } catch {
+    return null;
+  }
+  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password || !parsed.hostname) return null;
+  return { url: parsed.href, host: meetingProviderOf(parsed.href) ? null : parsed.hostname };
+}
+
+/** The event's Join, when it has one that's safe to offer. */
+export function findJoinLink(event: EventPlaces): JoinLink | null {
+  const link = findMeetingLink(event);
+  return link ? joinLinkFrom(link.uri) : null;
+}
+
 /** The first location's display name, if any. */
 export function primaryLocationName(event: Pick<EventPlaces, 'locations'>): string | undefined {
   const name = Object.values(event.locations ?? {})[0]?.name?.trim();
@@ -157,11 +185,28 @@ export function locationAction(location: string, meeting: MeetingLink | null): L
   return { kind: 'maps', query: value };
 }
 
+/** The map services an event's address can open in (#1972). */
+export const MAPS_PROVIDERS = ['google', 'openstreetmap', 'cartes'] as const;
+export type MapsProvider = (typeof MAPS_PROVIDERS)[number];
+
+export const MAPS_PROVIDER_NAMES: Record<MapsProvider, string> = {
+  google: 'Google Maps',
+  openstreetmap: 'OpenStreetMap',
+  cartes: 'cartes.app',
+};
+
+export function isMapsProvider(value: unknown): value is MapsProvider {
+  return (MAPS_PROVIDERS as readonly unknown[]).includes(value);
+}
+
 /**
  * A maps URL for a free-text address. The Google Maps universal link opens
- * the Maps app on a phone when it is installed, the site otherwise.
+ * the Maps app on a phone when it is installed, the site otherwise; the
+ * other services open in the browser. cartes.app runs the search from `q`.
  */
-export function mapsUrl(query: string): string {
+export function mapsUrl(query: string, provider: MapsProvider): string {
   const q = encodeURIComponent(query.replace(/\s+/g, ' ').trim());
+  if (provider === 'openstreetmap') return `https://www.openstreetmap.org/search?query=${q}`;
+  if (provider === 'cartes') return `https://cartes.app/?q=${q}`;
   return `https://www.google.com/maps/search/?api=1&query=${q}`;
 }

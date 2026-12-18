@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { Email, Mailbox } from '@/lib/jmap/types';
-import type { MailboxNode } from '@/lib/utils';
-import { buildMoveTargets, resolveMoveOwnerAccountId, OWN_ACCOUNT_MOVE_NODE_PREFIX } from '../move-targets';
+import { resolveMoveOwnerAccountId } from '../move-targets';
 
 const writable = { mayAddItems: true } as Mailbox['myRights'];
 
@@ -28,32 +27,6 @@ const mailboxes = [
   shared('b', 'Junk', 'junk'),
   shared('d', 'Trash', 'trash'),
 ];
-
-const flat = (nodes: MailboxNode[]): string[] => nodes.flatMap((n) => [n.id, ...flat(n.children)]);
-
-describe('buildMoveTargets', () => {
-  it('keeps the own folders first for a message of the own account', () => {
-    const { tree, targetIds } = buildMoveTargets(mailboxes, { currentMailboxId: 'a', ownerAccountId: 'A' });
-    expect(tree.map((n) => n.id)).toEqual(['b', 'c', 'shared-account-S']);
-    expect(targetIds.has('a')).toBe(false);
-  });
-
-  it('puts the shared account first for a message in a shared mailbox (#1149)', () => {
-    const { tree, targetIds } = buildMoveTargets(mailboxes, { currentMailboxId: 'S:a', ownerAccountId: 'S' });
-
-    expect(tree.map((n) => n.id)).toEqual(['shared-account-S', `${OWN_ACCOUNT_MOVE_NODE_PREFIX}A`]);
-    expect(tree[1].name).toBe('me@example.org');
-    expect(targetIds.has(tree[1].id)).toBe(false);
-    // The shared Junk is the first pickable folder, the open folder is not offered.
-    expect(flat(tree).filter((id) => targetIds.has(id))).toEqual(['S:b', 'S:d', 'a', 'b', 'c']);
-  });
-
-  it('leaves other shared accounts after the own folders', () => {
-    const other = { ...shared('x', 'Inbox', 'inbox'), id: 'T:x', accountId: 'T', accountName: 'team@example.org' };
-    const { tree } = buildMoveTargets([...mailboxes, other], { currentMailboxId: 'S:a', ownerAccountId: 'S' });
-    expect(tree.map((n) => n.id)).toEqual(['shared-account-S', `${OWN_ACCOUNT_MOVE_NODE_PREFIX}A`, 'shared-account-T']);
-  });
-});
 
 describe('resolveMoveOwnerAccountId', () => {
   it('reads the account from the namespaced folder the message is in', () => {

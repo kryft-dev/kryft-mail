@@ -2,13 +2,14 @@ import { render, screen, waitFor, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ThreadListItem } from '../thread-list-item';
 import { clearRowBadgeCache, normalizeBadges, MAX_ROW_BADGES } from '../plugin-row-badges';
-import { useSettingsStore, DEFAULT_KEYWORDS } from '@/stores/settings-store';
+import { useSettingsStore } from '@/stores/settings-store';
+import { DEFAULT_KEYWORDS } from '@/stores/settings-keywords';
 import { useEmailStore } from '@/stores/email-store';
 import { useUIStore } from '@/stores/ui-store';
 import { groupEmailsByThread } from '@/lib/thread-utils';
 import { renderHooks, clearAllHooks } from '@/lib/plugin-hooks';
 import { refreshRowBadges, resetRowBadgeRefresh } from '@/lib/plugin-sandbox/row-badges';
-import type { Email } from '@/lib/jmap/types';
+import type { Email, Mailbox } from '@/lib/jmap/types';
 
 // onEmailListItemRender: plugins add small badges next to a row's subject.
 
@@ -17,14 +18,17 @@ vi.mock('@/hooks/use-email-drag', () => ({
 }));
 
 vi.mock('@/stores/auth-store', () => {
-  const state = { identities: [], username: null };
+  const state = { identities: [], username: null, activeAccountId: 'login-1', getClientForAccount: () => undefined };
   return {
-    useAuthStore: (selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state),
+    useAuthStore: Object.assign(
+      (selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state),
+      { subscribe: () => () => {}, getState: () => state },
+    ),
   };
 });
 
 vi.mock('@/stores/account-store', () => {
-  const state = { getAccountById: () => undefined };
+  const state = { accounts: [], getAccountById: () => undefined };
   return {
     useAccountStore: Object.assign(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -58,7 +62,7 @@ beforeEach(() => {
   clearAllHooks();
   clearRowBadgeCache();
   resetRowBadgeRefresh();
-  useUIStore.setState({ isMobile: false, isTablet: false, isDesktop: true });
+  useUIStore.setState({ isMobile: false, isCompact: false, isDesktop: true });
   useSettingsStore.setState({
     emailKeywords: [...DEFAULT_KEYWORDS],
     showPreview: false,
@@ -89,6 +93,35 @@ describe('plugin badges in message-list rows', () => {
     expect(ctx.email).not.toHaveProperty('mailboxIds.inbox');
   });
 
+  it('draws a badge\'s icon before its label, and none for a name that isn\'t one', async () => {
+    renderHooks.onEmailListItemRender.register('test', async () => [
+      { key: 'done', label: 'Done', icon: 'check' },
+      { key: 'bad', label: 'Bad', icon: 'x"><script>' },
+    ]);
+
+    const { container } = render(row([makeEmail()]));
+
+    await screen.findByText('Done');
+    const done = container.querySelector('[data-plugin-row-badge="done"]')!;
+    expect(done.querySelector('svg[data-badge-icon="check"]')).not.toBeNull();
+    expect(done).toHaveTextContent('Done');
+    expect(container.querySelector('[data-plugin-row-badge="bad"] svg')).toBeNull();
+    expect(normalizeBadges([{ key: 'bad', label: 'Bad', icon: 'x"><script>' }])[0]).not.toHaveProperty('icon');
+  });
+
+  it('draws an icon-only badge, read out by its title', async () => {
+    renderHooks.onEmailListItemRender.register('test', async () => [
+      { key: 'fu-done', label: '', icon: 'flag-check', title: 'Follow-up done' },
+    ]);
+
+    const { container } = render(row([makeEmail()]));
+
+    const badge = await screen.findByRole('img', { name: 'Follow-up done' });
+    expect(badge).toHaveAttribute('data-plugin-row-badge', 'fu-done');
+    expect(badge).toHaveTextContent('');
+    expect(container.querySelector('[data-plugin-row-badge="fu-done"] svg')).not.toBeNull();
+  });
+
   it('asks the plugin again when it requests a refresh, at most once a second', async () => {
     let label = 'Open';
     const handler = vi.fn(async () => [{ key: 'task', label }]);
@@ -104,7 +137,7 @@ describe('plugin badges in message-list rows', () => {
   });
 
   it('shows badges on a conversation row and on the phone layout', async () => {
-    useUIStore.setState({ isMobile: true, isTablet: false, isDesktop: false });
+    useUIStore.setState({ isMobile: true, isCompact: false, isDesktop: false });
     renderHooks.onEmailListItemRender.register('test', async () => [{ key: 'k', label: 'Phone badge' }]);
 
     render(row([
@@ -144,6 +177,44 @@ describe('plugin badges in message-list rows', () => {
     await waitFor(() => expect(handler).toHaveBeenCalledTimes(2));
   });
 
+  it('keeps the answers for messages of different accounts that share an id apart', async () => {
+    // JMAP ids are unique within an account only: two shared accounts can
+    // each hold a message "m1".
+    renderHooks.onEmailListItemRender.register('test', async (badges: unknown[], { email }: { email: { subject: string } }) => (
+      email.subject === 'Badged message' ? [...badges, { key: 'k', label: 'Badge' }] : badges
+    ));
+    const shared = (accountId: string) => ({
+      id: `${accountId}:inbox`, name: 'Inbox', role: 'inbox', accountId, isShared: true,
+    }) as unknown as Mailbox;
+    useEmailStore.setState({ mailboxes: [shared('acc-a'), shared('acc-b')], selectedMailbox: 'acc-a:inbox' });
+
+    const view = render(row([makeEmail({ id: 'm1', subject: 'Badged message' })]));
+    await screen.findByText('Badge');
+    view.unmount();
+
+    // The same id listed in another account's folder.
+    act(() => { useEmailStore.setState({ selectedMailbox: 'acc-b:inbox' }); });
+    render(row([makeEmail({ id: 'm1', subject: 'Other message' })]));
+    await screen.findByText('Other message');
+    await act(async () => {});
+    expect(screen.queryByText('Badge')).toBeNull();
+  });
+
+  it('keeps the answers for rows of a merged view apart by the account each comes from', async () => {
+    renderHooks.onEmailListItemRender.register('test', async (badges: unknown[], { email }: { email: { subject: string } }) => (
+      email.subject === 'Badged message' ? [...badges, { key: 'k', label: 'Badge' }] : badges
+    ));
+
+    const view = render(row([makeEmail({ id: 'm1', subject: 'Badged message', sourceClientAccountId: 'login-1', sourceAccountId: 'acc-a' })]));
+    await screen.findByText('Badge');
+    view.unmount();
+
+    render(row([makeEmail({ id: 'm1', subject: 'Other message', sourceClientAccountId: 'login-1', sourceAccountId: 'acc-b' })]));
+    await screen.findByText('Other message');
+    await act(async () => {});
+    expect(screen.queryByText('Badge')).toBeNull();
+  });
+
   it('does nothing without a handler', async () => {
     const transform = vi.spyOn(renderHooks.onEmailListItemRender, 'transform');
     render(row([makeEmail()]));
@@ -151,6 +222,17 @@ describe('plugin badges in message-list rows', () => {
     expect(transform).not.toHaveBeenCalled();
     expect(screen.queryByTestId('plugin-row-badges')).toBeNull();
     transform.mockRestore();
+  });
+
+  it('asks rows drawn before the plugin started once its handler arrives, and drops the badge when it goes', async () => {
+    render(row([makeEmail()]));
+    await act(async () => {});
+    expect(screen.queryByTestId('plugin-row-badges')).toBeNull();
+    let off: { dispose: () => void } = { dispose: () => {} };
+    act(() => { off = renderHooks.onEmailListItemRender.register('e-invoice', () => [{ key: 'e', label: 'E-invoice' }]); });
+    expect(await screen.findByText('E-invoice')).toBeInTheDocument();
+    act(() => { off.dispose(); });
+    await waitFor(() => expect(screen.queryByText('E-invoice')).toBeNull());
   });
 });
 
@@ -171,5 +253,14 @@ describe('normalizeBadges', () => {
       { key: 'd', label: 'D' },
     ]);
     expect(normalizeBadges(undefined)).toEqual([]);
+  });
+
+  it('keeps a badge without a label only with an icon and a key', () => {
+    expect(normalizeBadges([
+      { key: 'i', label: '', icon: 'check', title: 'Done' },
+      { key: 'n', label: '' },
+      { label: '', icon: 'check' },
+      { key: 'x', label: '', icon: 'x"><script>' },
+    ])).toEqual([{ key: 'i', label: '', icon: 'check', title: 'Done' }]);
   });
 });

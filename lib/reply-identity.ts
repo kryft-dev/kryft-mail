@@ -1,4 +1,6 @@
 import type { Identity } from '@/lib/jmap/types';
+import { comparableAddress, comparableBaseAddress } from '@/lib/rfc5322-mailbox';
+import { isSelfSent } from '@/lib/reply-recipients';
 
 interface ReplyRecipient {
   email?: string | null;
@@ -9,25 +11,72 @@ interface ReplyRecipients {
   to?: ReplyRecipient[];
   cc?: ReplyRecipient[];
   bcc?: ReplyRecipient[];
+  /**
+   * Addresses the message was delivered to, from `deliveryAddresses`. Only
+   * looked at when To/Cc/Bcc have no match: mail to a catch-all alias that is
+   * not in the headers (GitHub notifications, lists, Bcc) only shows the alias
+   * there (#1353).
+   */
+  deliveredTo?: string[];
 }
 
-function normalizeEmailAddress(email: string): string {
-  return email.trim().toLowerCase();
+/**
+ * Headers that name the address a message was delivered to, most trusted
+ * first. Stalwart adds `Delivered-To` with the envelope recipient on local
+ * delivery, so on our own server it is the alias itself. The X- ones come
+ * from upstream providers that forwarded or fetched the message.
+ */
+const DELIVERY_HEADERS = ['delivered-to', 'x-original-to', 'x-delivered-to', 'x-original-delivered-to'];
+
+const ANGLE_ADDRESS = /<\s*([^<>\s@]+@[^<>\s@]+)\s*>/;
+const BARE_ADDRESS = /([^\s<>"',;:@]+@[^\s<>"',;:@]+)/;
+
+function addressInHeader(value: string): string | null {
+  const match = value.match(ANGLE_ADDRESS) ?? value.match(BARE_ADDRESS);
+  return match ? match[1].replace(/\.$/, '') : null;
 }
 
-function normalizeBaseEmailAddress(email: string): string {
-  const normalized = normalizeEmailAddress(email);
-  const atIndex = normalized.indexOf('@');
-
-  if (atIndex <= 0) {
-    return normalized;
+/**
+ * The delivery addresses of a message, in header order (the topmost
+ * `Delivered-To` is the last hop, our own server), without duplicates.
+ * Takes the header record the full message fetch builds; names are matched
+ * case-insensitively since servers differ in how they spell them.
+ */
+export function deliveryAddresses(headers?: Record<string, string | string[]> | null): string[] {
+  if (!headers) return [];
+  const byName = new Map<string, string[]>();
+  for (const [name, value] of Object.entries(headers)) {
+    const key = name.toLowerCase();
+    if (!DELIVERY_HEADERS.includes(key)) continue;
+    const values = Array.isArray(value) ? value : [value];
+    byName.set(key, [...(byName.get(key) ?? []), ...values.filter((v) => typeof v === 'string')]);
   }
 
-  const localPart = normalized.slice(0, atIndex);
-  const domain = normalized.slice(atIndex + 1);
-  const plusIndex = localPart.indexOf('+');
+  const seen = new Set<string>();
+  const addresses: string[] = [];
+  for (const name of DELIVERY_HEADERS) {
+    for (const value of byName.get(name) ?? []) {
+      const address = addressInHeader(value);
+      if (!address) continue;
+      const key = address.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      addresses.push(address);
+    }
+  }
+  return addresses;
+}
 
-  return `${plusIndex >= 0 ? localPart.slice(0, plusIndex) : localPart}@${domain}`;
+function headerAddresses(recipients: ReplyRecipients): string[] {
+  return [...(recipients.to || []), ...(recipients.cc || []), ...(recipients.bcc || [])]
+    .map((recipient) => recipient.email?.trim())
+    .filter((email): email is string => Boolean(email));
+}
+
+function cleanAddresses(addresses?: string[]): string[] {
+  return (addresses || [])
+    .map((address) => address?.trim())
+    .filter((address): address is string => Boolean(address));
 }
 
 function domainOf(email: string): string {
@@ -44,6 +93,9 @@ function domainOf(email: string): string {
  * list's order decide: `sortIdentities` deliberately puts the login's own
  * address first, so `To: team@, Cc: you@` would reply as you rather than as
  * the team - the exact case this is meant to fix.
+ *
+ * The delivery addresses (`deliveredTo`) are tried only after To/Cc/Bcc found
+ * nothing.
  */
 export function findReplyIdentityId(
   identities: Identity[],
@@ -53,14 +105,13 @@ export function findReplyIdentityId(
     return null;
   }
 
-  const receivedAddresses = [
-    ...(recipients.to || []),
-    ...(recipients.cc || []),
-    ...(recipients.bcc || []),
-  ]
-    .map((recipient) => recipient.email?.trim())
-    .filter((email): email is string => Boolean(email));
+  return (
+    matchOwnIdentity(identities, headerAddresses(recipients)) ??
+    matchOwnIdentity(identities, cleanAddresses(recipients.deliveredTo))
+  );
+}
 
+function matchOwnIdentity(identities: Identity[], receivedAddresses: string[]): string | null {
   if (receivedAddresses.length === 0) {
     return null;
   }
@@ -68,8 +119,8 @@ export function findReplyIdentityId(
   const byExact = new Map<string, string>();
   const byBase = new Map<string, { id: string; untagged: boolean }>();
   for (const identity of identities) {
-    const exact = normalizeEmailAddress(identity.email);
-    const base = normalizeBaseEmailAddress(identity.email);
+    const exact = comparableAddress(identity.email);
+    const base = comparableBaseAddress(identity.email);
     if (!byExact.has(exact)) {
       byExact.set(exact, identity.id);
     }
@@ -83,14 +134,14 @@ export function findReplyIdentityId(
   }
 
   for (const address of receivedAddresses) {
-    const exactId = byExact.get(normalizeEmailAddress(address));
+    const exactId = byExact.get(comparableAddress(address));
     if (exactId) {
       return exactId;
     }
   }
 
   for (const address of receivedAddresses) {
-    const baseMatch = byBase.get(normalizeBaseEmailAddress(address));
+    const baseMatch = byBase.get(comparableBaseAddress(address));
     if (baseMatch) {
       return baseMatch.id;
     }
@@ -115,14 +166,14 @@ export function findComposeIdentityId(
     return null;
   }
 
-  const exact = normalizeEmailAddress(email);
-  const exactIdentity = identities.find((identity) => normalizeEmailAddress(identity.email) === exact);
+  const exact = comparableAddress(email);
+  const exactIdentity = identities.find((identity) => comparableAddress(identity.email) === exact);
   if (exactIdentity) {
     return exactIdentity.id;
   }
 
-  const base = normalizeBaseEmailAddress(email);
-  const baseIdentity = identities.find((identity) => normalizeBaseEmailAddress(identity.email) === base);
+  const base = comparableBaseAddress(email);
+  const baseIdentity = identities.find((identity) => comparableBaseAddress(identity.email) === base);
 
   return baseIdentity?.id ?? null;
 }
@@ -178,23 +229,23 @@ export function findDraftIdentityId(
     return null;
   }
 
-  const wantEmail = normalizeEmailAddress(email);
+  const wantEmail = comparableAddress(email);
   const wantName = (from?.name ?? '').trim();
 
   const nameAndEmail = identities.find(
-    (i) => normalizeEmailAddress(i.email) === wantEmail && (i.name ?? '').trim() === wantName,
+    (i) => comparableAddress(i.email) === wantEmail && (i.name ?? '').trim() === wantName,
   );
   if (nameAndEmail) {
     return nameAndEmail.id;
   }
 
-  const exact = identities.find((i) => normalizeEmailAddress(i.email) === wantEmail);
+  const exact = identities.find((i) => comparableAddress(i.email) === wantEmail);
   if (exact) {
     return exact.id;
   }
 
-  const wantBase = normalizeBaseEmailAddress(email);
-  const base = identities.find((i) => normalizeBaseEmailAddress(i.email) === wantBase);
+  const wantBase = comparableBaseAddress(email);
+  const base = identities.find((i) => comparableBaseAddress(i.email) === wantBase);
   return base?.id ?? null;
 }
 
@@ -235,7 +286,11 @@ export interface ReplyFromResolution {
  *      uses, treat that recipient as a catch-all alias: return the matching
  *      identity + the recipient as a header-From override. Skipped in
  *      `exact` match mode.
- *   4. Else return `null` (caller falls back to primary identity).
+ *   4. Else run steps 1-3 again on the delivery addresses (`deliveredTo`),
+ *      so a catch-all alias that only shows up in `Delivered-To` still
+ *      becomes the From override (#1353). They come second so a catch-all
+ *      address in To/Cc keeps winning over the mailbox it was delivered to.
+ *   5. Else return `null` (caller falls back to primary identity).
  */
 export function resolveReplyFrom(
   identities: Identity[],
@@ -246,32 +301,41 @@ export function resolveReplyFrom(
     return null;
   }
 
-  const received: { email: string; name: string | undefined }[] = [
-    ...(recipients.to || []),
-    ...(recipients.cc || []),
-    ...(recipients.bcc || []),
-  ].flatMap((r) => {
-    const email = r.email?.trim();
-    if (!email) return [];
-    return [{ email, name: r.name?.trim() || undefined }];
-  });
+  const inHeaders = [...(recipients.to || []), ...(recipients.cc || []), ...(recipients.bcc || [])]
+    .flatMap((r) => {
+      const email = r.email?.trim();
+      if (!email) return [];
+      return [{ email, name: r.name?.trim() || undefined }];
+    });
+  const delivered = cleanAddresses(recipients.deliveredTo).map((email) => ({ email, name: undefined }));
 
+  return (
+    resolveFromAddresses(identities, inHeaders, matchMode) ??
+    resolveFromAddresses(identities, delivered, matchMode)
+  );
+}
+
+function resolveFromAddresses(
+  identities: Identity[],
+  received: { email: string; name: string | undefined }[],
+  matchMode: ReplyIdentityMatchMode,
+): ReplyFromResolution | null {
   if (received.length === 0) {
     return null;
   }
 
-  const identityEmails = new Set(identities.map((i) => normalizeEmailAddress(i.email)));
-  const identityBaseEmails = new Set(identities.map((i) => normalizeBaseEmailAddress(i.email)));
+  const identityEmails = new Set(identities.map((i) => comparableAddress(i.email)));
+  const identityBaseEmails = new Set(identities.map((i) => comparableBaseAddress(i.email)));
 
   const exactIdentity = identities.find((i) =>
-    received.some((r) => normalizeEmailAddress(r.email) === normalizeEmailAddress(i.email)),
+    received.some((r) => comparableAddress(r.email) === comparableAddress(i.email)),
   );
   if (exactIdentity) {
     return { identityId: exactIdentity.id };
   }
 
   const baseIdentity = identities.find((i) =>
-    received.some((r) => normalizeBaseEmailAddress(r.email) === normalizeBaseEmailAddress(i.email)),
+    received.some((r) => comparableBaseAddress(r.email) === comparableBaseAddress(i.email)),
   );
   if (baseIdentity) {
     return { identityId: baseIdentity.id };
@@ -284,8 +348,8 @@ export function resolveReplyFrom(
   const ownedDomains = new Set(identities.map((i) => domainOf(i.email)).filter(Boolean));
 
   const catchAll = received.find((r) => {
-    const email = normalizeEmailAddress(r.email);
-    if (identityEmails.has(email) || identityBaseEmails.has(normalizeBaseEmailAddress(email))) {
+    const email = comparableAddress(r.email);
+    if (identityEmails.has(email) || identityBaseEmails.has(comparableBaseAddress(email))) {
       return false;
     }
     return ownedDomains.has(domainOf(email));
@@ -301,4 +365,140 @@ export function resolveReplyFrom(
   }
 
   return null;
+}
+
+type OriginalAddress = { email?: string; name?: string };
+
+/** What the composer does with its From when nothing was picked yet. */
+export type AutoFrom =
+  /** Leave it: nothing matched, or the identities it needs aren't there yet. */
+  | { kind: 'none' }
+  /** A new message from another mailbox's identity. */
+  | { kind: 'compose'; identityId: string }
+  /** A reply or forward from this identity, with a header From override for a catch-all address. */
+  | { kind: 'identity'; identityId: string; override?: { email: string; name?: string } }
+  /** A reply or forward from the account's default identity. */
+  | { kind: 'default' };
+
+/**
+ * The From a composer picks by itself, before the user picks one.
+ *
+ * `autoSelectReplyIdentity` fused two behaviours: matching one of the user's
+ * OWN identities, which never rewrites `From:`, and the domain catch-all,
+ * which puts an address they have not configured into `From:`. Only the
+ * first is safe for everyone, so it is unconditional here; the rewrite stays
+ * behind the setting, which is what the setting's description promises.
+ */
+export function pickAutoFrom({
+  mode,
+  composeIdentities,
+  sourceIdentities,
+  composeFromAccountEmail,
+  composerLoginEmail,
+  sourceLoginEmail,
+  fromOtherAccount,
+  original,
+  autoSelectReplyIdentity,
+  matchMode,
+}: {
+  mode: 'compose' | 'reply' | 'replyAll' | 'forward';
+  /** The identities a new message may go out from (replies-only ones left out, #1673). */
+  composeIdentities: Identity[];
+  /** The identities of the account that holds the original message. */
+  sourceIdentities: Identity[];
+  /** The mailbox a new message was started from (see EmailComposer). */
+  composeFromAccountEmail?: string;
+  /** The login address of the account the composer was opened in. */
+  composerLoginEmail?: string;
+  /** The login address of the account holding the original, when it is another one. */
+  sourceLoginEmail?: string;
+  /** The original lies in another connected account than the composer's. */
+  fromOtherAccount: boolean;
+  original: { from?: OriginalAddress[]; to?: OriginalAddress[]; cc?: OriginalAddress[]; bcc?: OriginalAddress[]; deliveredTo?: string[] };
+  autoSelectReplyIdentity: boolean;
+  /** How far the catch-all rewrite reaches; 'exact' without custom From. */
+  matchMode: ReplyIdentityMatchMode;
+}): AutoFrom {
+  // New message started from a specific mailbox/account: default the From to
+  // that mailbox's identity instead of the primary one, so composing while
+  // viewing info@ sends as info@. Reply/forward fall through to the
+  // recipient-based resolution below.
+  if (mode === 'compose') {
+    if (!autoSelectReplyIdentity) return { kind: 'none' };
+    // `composeFromAccountEmail` falls back to the composer account's login
+    // address (`AccountEntry.email`) when the open folder is the account's
+    // own. That folder's default is the primary identity, which the user may
+    // have set to an alias (#507, #1711), so only another mailbox's address
+    // (a shared folder's owner, another connected account) picks an identity.
+    const loginEmail = composerLoginEmail?.trim().toLowerCase();
+    if (loginEmail && composeFromAccountEmail?.trim().toLowerCase() === loginEmail) return { kind: 'none' };
+    const identityId = findComposeIdentityId(composeIdentities, composeFromAccountEmail);
+    return identityId ? { kind: 'compose', identityId } : { kind: 'none' };
+  }
+
+  // `forward` resolves like a reply: the address the original was delivered
+  // to is the one to send from.
+
+  // The original lives on another connected account whose identities have
+  // not loaded yet: wait for them instead of settling on one of the active
+  // account's, which would then stay.
+  if (fromOtherAccount && sourceIdentities.length === 0) return { kind: 'none' };
+
+  // Replying to our own message in a thread (#703): keep sending as the
+  // identity that sent it. Resolving from the recipients here would pick the
+  // *other* party's address - and on a catch-all domain it would even set a
+  // From override to their address. An identity on the message's own account
+  // wins when two accounts share the address. Only the message's own account
+  // counts: mail another connected account sent here is a received message.
+  if (isSelfSent({ from: original.from }, sourceIdentities.map(i => i.email).filter(Boolean))) {
+    const senderIdentityId = findDraftIdentityId(sourceIdentities, original.from?.[0]);
+    if (senderIdentityId) return { kind: 'identity', identityId: senderIdentityId };
+  }
+
+  const recipients = { to: original.to, cc: original.cc, bcc: original.bcc };
+  // Where the message was delivered (Delivered-To and friends, #1353). Tried
+  // after each To/Cc/Bcc step below, so a catch-all address in To still
+  // beats the mailbox Stalwart delivered it to.
+  const deliveredTo = original.deliveredTo;
+
+  // Own-identity match: unconditional, since it only ever selects one of the
+  // user's own configured addresses.
+  const ownIdentityId = findReplyIdentityId(sourceIdentities, recipients);
+  if (ownIdentityId) return { kind: 'identity', identityId: ownIdentityId };
+
+  // Catch-all From rewrite: opt-in, and never on a forward. A reply continues
+  // a thread whose participants already know the addressing; a forward
+  // introduces the rewritten From to a recipient the user just typed, who has
+  // no way to tell it is not really from that person. `matchMode` lets a user
+  // keep the setting on but limit it to configured identities, for domains
+  // where the other addresses are distribution lists (#1000).
+  if (autoSelectReplyIdentity && mode !== 'forward') {
+    const resolved = resolveReplyFrom(sourceIdentities, { ...recipients, deliveredTo }, matchMode);
+    if (resolved) {
+      return {
+        kind: 'identity',
+        identityId: resolved.identityId,
+        ...(resolved.overrideEmail ? { override: { email: resolved.overrideEmail, ...(resolved.overrideName ? { name: resolved.overrideName } : {}) } } : {}),
+      };
+    }
+  }
+
+  // A delivery address that is one of the user's identities: unconditional,
+  // like the own-identity match above.
+  const deliveredIdentityId = findReplyIdentityId(sourceIdentities, { deliveredTo });
+  if (deliveredIdentityId) return { kind: 'identity', identityId: deliveredIdentityId };
+
+  // Nothing on the message's account matched, but it is not the active one:
+  // still send from it - the identity on its login address, else its first -
+  // rather than from the active account's default (#1104). On the active
+  // account the default already applies, and it is the user's choice (#507).
+  if (fromOtherAccount) {
+    const loginEmail = sourceLoginEmail?.trim().toLowerCase();
+    const accountIdentity = sourceIdentities.find(
+      (identity) => identity.email.trim().toLowerCase() === loginEmail
+    ) ?? sourceIdentities[0];
+    return { kind: 'identity', identityId: accountIdentity.id };
+  }
+
+  return { kind: 'default' };
 }

@@ -9,6 +9,9 @@ import {
   disabledByEnv,
   DEFAULT_VERSION_ENDPOINT,
 } from '@/lib/version-check';
+import { isNoThirdPartyTrafficOn } from '@/lib/admin/third-party-mode';
+import { storedDataUnavailableResponse } from '@/lib/stored-data-errors';
+import { readJsonBody } from '@/lib/api/json-body';
 
 /**
  * GET /api/admin/version
@@ -27,6 +30,7 @@ export async function GET(request: NextRequest) {
         endpoint: effectiveEndpoint(state),
         defaultEndpoint: DEFAULT_VERSION_ENDPOINT,
         disabledByEnv: disabledByEnv(),
+        disabledByNoThirdPartyTraffic: await isNoThirdPartyTrafficOn(),
         lastCheckedAt: state.lastCheckedAt,
         lastSuccessAt: state.lastSuccessAt,
         nextScheduledAt: state.nextScheduledAt,
@@ -38,6 +42,8 @@ export async function GET(request: NextRequest) {
     logger.error('version admin GET error', {
       error: err instanceof Error ? err.message : 'unknown',
     });
+    const unavailable = storedDataUnavailableResponse(err, { 'Cache-Control': 'no-store' });
+    if (unavailable) return unavailable;
     return NextResponse.json({ error: 'failed' }, { status: 500 });
   }
 }
@@ -51,7 +57,7 @@ export async function POST(req: NextRequest) {
     const auth = await requireAdminAuth(req);
     if ('error' in auth) return auth.error;
 
-    const body = (await req.json().catch(() => null)) as { action?: string } | null;
+    const body = (await readJsonBody(req)) as { action?: string } | null;
     if (!body || body.action !== 'check-now') {
       return NextResponse.json({ error: 'unknown action' }, { status: 400 });
     }
@@ -62,6 +68,8 @@ export async function POST(req: NextRequest) {
     logger.error('version admin POST error', {
       error: err instanceof Error ? err.message : 'unknown',
     });
+    const unavailable = storedDataUnavailableResponse(err, { 'Cache-Control': 'no-store' });
+    if (unavailable) return unavailable;
     return NextResponse.json({ error: 'failed' }, { status: 500 });
   }
 }

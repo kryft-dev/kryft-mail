@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { detectSetupState } from '@/lib/setup/state';
 import { verifySetupToken } from '@/lib/setup/token';
-import { buildSessionCookieAttributes } from '@/lib/setup/session';
+import { buildSessionCookieAttributes, setupStoreUnavailableResponse } from '@/lib/setup/session';
+import { isStoreUnavailableError } from '@/lib/shared-store';
+import { readJsonBody } from '@/lib/api/json-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,19 +19,21 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Setup is not active' }, { status: 404 });
   }
 
-  let body: { token?: unknown };
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
-  }
+  const body: { token?: unknown } = await readJsonBody(request);
+  if (body === undefined) return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
 
   const submitted = typeof body?.token === 'string' ? body.token.trim() : '';
   if (!submitted) {
     return NextResponse.json({ error: 'Token required' }, { status: 400 });
   }
 
-  const ok = await verifySetupToken(submitted);
+  let ok: boolean;
+  try {
+    ok = await verifySetupToken(submitted);
+  } catch (error) {
+    if (isStoreUnavailableError(error)) return setupStoreUnavailableResponse();
+    throw error;
+  }
   if (!ok) {
     // Don't differentiate between "wrong token" and "no token issued" - the
     // operator either has it from the logs or they don't.

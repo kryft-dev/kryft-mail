@@ -1,11 +1,14 @@
 // Host-side "Connect account" requests. A plugin asks to connect one of the
 // user-scope credentials its manifest declares (api.proxy.connect); the host
 // shows its own dialog naming the plugin and the server, the user types the
-// password there, and it goes straight to /api/plugin-secrets. The plugin
-// only learns whether the account is connected.
+// password there, and it goes straight to /api/plugin-secrets. For a
+// credential that declares `appPassword` the user only confirms, and the
+// server makes an app password. The plugin only learns whether the account
+// is connected.
 
 import type { UserCredentialSpec } from '@/lib/plugin-secrets/credentials';
 import { apiFetch } from '../browser-navigation';
+import { getActiveAccountSlotHeaders } from '../auth/active-account-slot';
 
 export interface ConnectRequest {
   id: string;
@@ -17,8 +20,10 @@ export interface ConnectRequest {
    * `password`: the user types a password or key here.
    * `signin`: only the server is approved here; the plugin then runs a
    * sign-in flow whose answer the proxy captures (Nextcloud Login Flow v2).
+   * `appPassword`: the user confirms, the server makes an app password on
+   * the mail account they are signed in to.
    */
-  mode: 'password' | 'signin';
+  mode: 'password' | 'signin' | 'appPassword';
   /** Server address to suggest when the manifest leaves it to the user. */
   suggestedOrigin?: string;
   suggestedUsername?: string;
@@ -73,21 +78,21 @@ export function cancelConnectFor(pluginId: string): void {
   if (current?.pluginId === pluginId) current.resolve({ connected: false });
 }
 
-export interface SaveCredentialInput {
+export type SaveCredentialInput = {
   pluginId: string;
   credentialId: string;
   label: string;
-  origin: string;
-  inject: UserCredentialSpec['inject'];
-  username?: string;
-  secret?: string;
-}
+} & (
+  | { origin: string; inject: UserCredentialSpec['inject']; username?: string; secret?: string }
+  // The permissions the dialog showed: the server refuses when its manifest lists others.
+  | { appPassword: true; permissions: string[] }
+);
 
 /** POST to /api/plugin-secrets. Returns an error message, or null. */
 export async function saveCredential(input: SaveCredentialInput): Promise<string | null> {
   const res = await apiFetch('/api/plugin-secrets', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...getActiveAccountSlotHeaders() },
     body: JSON.stringify(input),
   });
   if (res.ok) return null;
@@ -103,7 +108,7 @@ export async function saveCredential(input: SaveCredentialInput): Promise<string
 export async function forgetCredentials(pluginId: string, credentialId?: string): Promise<boolean> {
   const query = new URLSearchParams({ plugin: pluginId, ...(credentialId ? { credential: credentialId } : {}) });
   try {
-    const res = await apiFetch(`/api/plugin-secrets?${query}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/plugin-secrets?${query}`, { method: 'DELETE', headers: getActiveAccountSlotHeaders() });
     return res.ok;
   } catch {
     return false;
@@ -135,7 +140,7 @@ export interface CredentialOverview {
 export async function credentialOverview(pluginId?: string): Promise<CredentialOverview> {
   const query = pluginId ? `?plugin=${encodeURIComponent(pluginId)}` : '';
   try {
-    const res = await apiFetch(`/api/plugin-secrets${query}`);
+    const res = await apiFetch(`/api/plugin-secrets${query}`, { headers: getActiveAccountSlotHeaders() });
     if (!res.ok) return { credentials: [], admin: [], adminOrigins: [] };
     const body = await res.json() as Partial<CredentialOverview>;
     return {

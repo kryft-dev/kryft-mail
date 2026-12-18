@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { JMAPClient, RecipientsRejectedError, formatRejectedRecipients, rejectedRecipients } from '../jmap/client';
+import { JMAPClient } from '../jmap/client';
+import { RecipientsRejectedError, formatRejectedRecipients, rejectedRecipients } from '../jmap/email-submission';
 import type { DeliveryStatus } from '../jmap/types';
 
 // #1123: Stalwart runs RCPT TO while creating the EmailSubmission. A refused
@@ -355,6 +356,32 @@ describe('JMAPClient raw sends envelope recipients (#1206)', () => {
     expect(submissionCreate(requests).envelope).toEqual({
       mailFrom: { email: 'user@example.com' },
       rcptTo: [{ email: 'to@example.net' }, { email: 'bcc@example.net' }],
+    });
+  });
+
+  it('sendRawEmail asks for delivery notifications and required TLS when the composer did', async () => {
+    const { requests } = mockServer();
+
+    await rawClient().sendRawEmail(new Blob(['raw']), 'identity-1', 'mb-sent', 'mb-drafts', undefined,
+      ['to@example.net', 'bcc@example.net'], undefined, { requestDsn: true, requireTls: true });
+
+    expect(submissionCreate(requests).envelope).toEqual({
+      mailFrom: { email: 'user@example.com', parameters: { REQUIRETLS: null, RET: 'HDRS' } },
+      rcptTo: [
+        { email: 'to@example.net', parameters: { NOTIFY: 'SUCCESS,FAILURE,DELAY' } },
+        { email: 'bcc@example.net', parameters: { NOTIFY: 'SUCCESS,FAILURE,DELAY' } },
+      ],
+    });
+  });
+
+  it('submitRawEmail asks for delivery notifications when the composer did', async () => {
+    const { requests } = mockServer();
+
+    await rawClient().submitRawEmail(new Blob(['raw']), 'identity-1', undefined, ['to@example.net'], undefined, { requestDsn: true });
+
+    expect(submissionCreate(requests).envelope).toEqual({
+      mailFrom: { email: 'user@example.com', parameters: { RET: 'HDRS' } },
+      rcptTo: [{ email: 'to@example.net', parameters: { NOTIFY: 'SUCCESS,FAILURE,DELAY' } }],
     });
   });
 

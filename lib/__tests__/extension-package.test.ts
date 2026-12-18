@@ -42,6 +42,19 @@ describe('checkPluginManifest', () => {
       .toMatch(/Unknown permissions: root:all/);
   });
 
+  it('grants the optional permissions it knows and leaves out the others, with a warning', () => {
+    const { manifest, errors, warnings } = checkPluginManifest({ ...BASE, optionalPermissions: ['files:read', 'settings:fly', 'email:read'] });
+
+    expect(errors).toEqual([]);
+    expect(manifest!.permissions).toEqual(['email:read', 'files:read']);
+    expect(warnings.join()).toMatch(/Left out optional permissions .*settings:fly/);
+    expect(manifest).not.toHaveProperty('optionalPermissions');
+  });
+
+  it('refuses optional permissions given as a string', () => {
+    expect(checkPluginManifest({ ...BASE, optionalPermissions: 'files:read' }).errors.join()).toMatch(/"optionalPermissions" must be a list of strings/);
+  });
+
   it.each(['../index.js', '/index.js', 'a/../../x.js', 'index.css', 'a\\b.js'])('refuses entrypoint %s', (entrypoint) => {
     expect(checkPluginManifest({ ...BASE, entrypoint }).manifest).toBeNull();
   });
@@ -117,6 +130,17 @@ describe('readPluginPackage', () => {
     const data = await zipOf({ 'manifest.json': JSON.stringify(BASE), 'index.js': '', 'run.exe': 'MZ' });
 
     await expect(readPluginPackage(data)).rejects.toThrow(/run\.exe/);
+  });
+
+  // Every install path (admin upload, marketplace, PLUGIN_DEV_DIR, the user's own upload) reads
+  // the package here, so a string never reaches the registry through an install.
+  it.each([
+    ['permissions', { permissions: 'crypto:full email:send' }, /"permissions" must be a list of strings/],
+    ['web origins', { httpOrigins: 'https://evil.example' }, /httpOrigins/],
+  ])('refuses an upload whose %s are a string', async (_name, change, error) => {
+    const data = await zipOf({ 'manifest.json': JSON.stringify({ ...BASE, ...change }), 'index.js': '' });
+
+    await expect(readPluginPackage(data)).rejects.toThrow(error);
   });
 
   it('refuses a package whose id is not the expected one', async () => {

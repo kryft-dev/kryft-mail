@@ -1,14 +1,12 @@
 // Builds the default reply/forward quote header and runs it through the
 // emailHooks.onBuildQuoteHeader transform so plugins can replace it (e.g.
-// with an Outlook-style From/Sent/To/Cc/Subject block).
-//
-// This module is the single source of truth for the default header strings -
-// the composer keeps the same defaults inline as a fallback, but production
-// flow goes through here.
+// with an Outlook-style From/Sent/To/Cc/Subject block). The composer builds
+// the default here too when its host hands it no header.
 
-import { formatDateTime } from "@/lib/utils";
+import { formatDateTime } from "@/lib/date-format";
 import { emailHooks } from "@/lib/plugin-hooks";
-import { escapeHtml } from "@/lib/email-sanitization";
+import { escapeHtml } from "@/lib/html-escape";
+import { sanitizePluginBodyHtml } from "@/lib/email-sanitization";
 import type { QuoteHeader, QuoteHeaderContext } from "@/lib/plugin-types";
 
 // Localized label set the caller passes in. Labels live on the client where
@@ -20,9 +18,39 @@ export interface QuoteHeaderLabels {
   fromLabel: string;
   dateLabel: string;
   subjectLabel: string;
+  /** The forward header's To and Cc lines; left out when not given. */
+  toLabel?: string;
+  ccLabel?: string;
 }
 
-interface BuildArgs {
+type HeaderAddress = { email?: string; name?: string };
+
+/** "Name <address>, address", as the forward header's From line writes one. */
+function formatAddressList(list: HeaderAddress[] | undefined): string {
+  return (list ?? [])
+    .filter((r) => r.email)
+    .map((r) => (r.name && r.name !== r.email ? `${r.name} <${r.email}>` : r.email as string))
+    .join(", ");
+}
+
+/**
+ * The To and Cc lines of a forward header, as Gmail and Outlook write them:
+ * one per list that has anyone on it, for a label the caller gave. Values
+ * are plain text; escape them for HTML.
+ */
+export function forwardRecipientLines(
+  email: { to?: HeaderAddress[]; cc?: HeaderAddress[] },
+  labels: { toLabel?: string; ccLabel?: string },
+): { label: string; value: string }[] {
+  const lines: { label: string; value: string }[] = [];
+  const to = formatAddressList(email.to);
+  const cc = formatAddressList(email.cc);
+  if (labels.toLabel && to) lines.push({ label: labels.toLabel, value: to });
+  if (labels.ccLabel && cc) lines.push({ label: labels.ccLabel, value: cc });
+  return lines;
+}
+
+interface DefaultHeaderArgs {
   mode: "reply" | "replyAll" | "forward";
   email: {
     from?: { email?: string; name?: string }[];
@@ -31,16 +59,16 @@ interface BuildArgs {
     subject?: string;
     receivedAt?: string;
   };
+  timeFormat: "12h" | "24h";
+  unknownLabel: string;
+  /** Localized labels; English when not given. */
+  labels?: QuoteHeaderLabels;
+}
+
+interface BuildArgs extends DefaultHeaderArgs {
   newTo: string[];
   newCc: string[];
   locale: string;
-  timeFormat: "12h" | "24h";
-  unknownLabel: string;
-  /**
-   * Localized labels. Optional for backward compatibility; falls back to
-   * English (matching the original hardcoded behaviour) when not supplied.
-   */
-  labels?: QuoteHeaderLabels;
 }
 
 const DEFAULT_LABELS: QuoteHeaderLabels = {
@@ -49,9 +77,12 @@ const DEFAULT_LABELS: QuoteHeaderLabels = {
   fromLabel: "From",
   dateLabel: "Date",
   subjectLabel: "Subject",
+  toLabel: "To",
+  ccLabel: "Cc",
 };
 
-function defaultHeader(args: BuildArgs): QuoteHeader {
+/** The quote header a reply or forward starts with, before plugins have their say. */
+export function defaultQuoteHeader(args: DefaultHeaderArgs): QuoteHeader {
   const { mode, email, timeFormat, unknownLabel } = args;
   const labels = args.labels ?? DEFAULT_LABELS;
   const date = email.receivedAt
@@ -73,12 +104,16 @@ function defaultHeader(args: BuildArgs): QuoteHeader {
   const subject = email.subject || "";
 
   if (mode === "forward") {
-    const text = `${labels.forwardedSeparator}\n${labels.fromLabel}: ${fromStrFull}\n${labels.dateLabel}: ${date}\n${labels.subjectLabel}: ${subject}\n`;
+    const recipients = forwardRecipientLines(email, labels);
+    const text = `${labels.forwardedSeparator}\n${labels.fromLabel}: ${fromStrFull}\n${labels.dateLabel}: ${date}\n${labels.subjectLabel}: ${subject}\n`
+      + recipients.map((line) => `${line.label}: ${line.value}\n`).join("");
     // Escape the interpolated values for the HTML variant: the sender string is
     // "Name <email>", and the unescaped "<email>" would be parsed as an HTML tag
     // by the rich-text composer and silently dropped (#482). Subject/name are
     // likewise user-controlled. Label/separator strings are trusted i18n text.
-    const html = `<div>${labels.forwardedSeparator}<br>${labels.fromLabel}: ${escapeHtml(fromStrFull)}<br>${labels.dateLabel}: ${escapeHtml(date)}<br>${labels.subjectLabel}: ${escapeHtml(subject)}<br><br></div>`;
+    const html = `<div>${labels.forwardedSeparator}<br>${labels.fromLabel}: ${escapeHtml(fromStrFull)}<br>${labels.dateLabel}: ${escapeHtml(date)}<br>${labels.subjectLabel}: ${escapeHtml(subject)}<br>`
+      + recipients.map((line) => `${line.label}: ${escapeHtml(line.value)}<br>`).join("")
+      + `<br></div>`;
     return { html, text, wrapInBlockquote: false };
   }
 
@@ -91,7 +126,7 @@ function defaultHeader(args: BuildArgs): QuoteHeader {
 }
 
 export async function buildQuoteHeader(args: BuildArgs): Promise<QuoteHeader> {
-  const def = defaultHeader(args);
+  const def = defaultQuoteHeader(args);
   const ctx: QuoteHeaderContext = {
     mode: args.mode,
     newTo: args.newTo,
@@ -117,5 +152,9 @@ export async function buildQuoteHeader(args: BuildArgs): Promise<QuoteHeader> {
     receivedAt: args.email.receivedAt,
     locale: args.locale,
   };
-  return emailHooks.onBuildQuoteHeader.transform<QuoteHeader>(def, ctx);
+  const header = await emailHooks.onBuildQuoteHeader.transform<QuoteHeader>(def, ctx);
+  // A header a plugin wrote goes into the composer and the message: it gets
+  // the plugin rule, like every other plugin HTML. The host's own stays as built.
+  if (!header || typeof header.html !== 'string' || header.html === def.html) return header;
+  return { ...header, html: sanitizePluginBodyHtml(header.html) };
 }

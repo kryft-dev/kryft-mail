@@ -7,6 +7,7 @@ import {
   addAccount,
   switchAccount,
   seedSettings,
+  openAllAccounts,
   folderRow,
   openFolder,
   emailItem,
@@ -52,7 +53,8 @@ test.describe('Cross-account attachments', () => {
     await switchAccount(page, alice.email);
     await forceSync(page);
 
-    // Open the All-Mail view and bob's message.
+    // Open the All-Mail view of All accounts and bob's message.
+    await openAllAccounts(page);
     await expect(folderRow(page, { name: '__cross_all__' }).first()).toBeVisible();
     await openFolder(page, { name: '__cross_all__' });
     await forceSync(page);
@@ -96,6 +98,7 @@ test.describe('Cross-account attachments', () => {
     await switchAccount(page, alice.email);
     await forceSync(page);
 
+    await openAllAccounts(page);
     await openFolder(page, { name: '__cross_all__' });
     await forceSync(page);
     await expectEmailVisible(page, subject);
@@ -103,7 +106,8 @@ test.describe('Cross-account attachments', () => {
 
     // The inline cid: image resolves to a blob URL fetched from bob's account.
     // Pre-fix the fetch 404s and it falls back to the data:image/gif placeholder.
-    const img = page.frameLocator('iframe[title="Email content"]').locator('img').first();
+    // The frame is named after the subject (c20b9846b).
+    const img = page.frameLocator(`iframe[title="Message: ${subject}"]`).locator('img').first();
     await expect
       .poll(async () => (await img.getAttribute('src').catch(() => '')) ?? '', { timeout: 15000 })
       .toMatch(/^blob:/);

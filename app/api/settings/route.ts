@@ -2,15 +2,24 @@ import { NextRequest, NextResponse } from 'next/server';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
 import { cookies } from 'next/headers';
 import { logger } from '@/lib/logger';
-import { decryptSession } from '@/lib/auth/crypto';
+import { loggableError } from '@/lib/oauth/answer-summary';
+import { decryptSession, sessionAuthHeader } from '@/lib/auth/crypto';
 import { sessionCookieName } from '@/lib/auth/session-cookie';
-import { readStalwartAuthContextFromStore } from '@/lib/stalwart/auth-context';
-import { saveUserSettings, loadUserSettings, deleteUserSettings } from '@/lib/settings-sync';
+import { readCurrentStalwartAuthContext, rememberedSessionPastMaxAge } from '@/lib/stalwart/auth-context';
+import { updateUserSettings, loadUserSettings, deleteUserSettings } from '@/lib/settings-sync';
 import { configManager } from '@/lib/admin/config-manager';
+import { resolvePolicy } from '@/lib/admin/policy-scopes';
 import { hasSessionSecret } from '@/lib/auth/session-secret';
 import { MAX_ACCOUNT_SLOTS } from '@/lib/account-utils';
 import { mergeStoredTemplates } from '@/lib/template-merge';
 import { mergeStoredSubscriptions } from '@/lib/calendar-subscription-sync';
+import { mergeStoredSettingStamps } from '@/lib/settings-sync-stamps';
+import { mergeStoredPluginSync } from '@/lib/plugin-sync';
+import { storedDataUnavailableResponse } from '@/lib/stored-data-errors';
+import { storedCredentialLiveness } from '@/lib/stalwart/credential-liveness';
+import { withoutTrailingSlashes } from '@/lib/http-url';
+import { readJsonBody } from '@/lib/api/json-body';
+import { invalidJsonBody } from '@/lib/api/responses';
 
 /** Largest settings blob a client may store (templates and signatures included). */
 const SETTINGS_MAX_BYTES = 2 * 1024 * 1024;
@@ -48,8 +57,9 @@ function classifyError(error: unknown): { message: string; status: number } {
           status: 500,
         };
       }
+      // The message stays in the log: it can quote what it failed on.
       return {
-        message: `Internal server error: ${msg}`,
+        message: 'Internal server error',
         status: 500,
       };
   }
@@ -62,9 +72,14 @@ function isEnabled(): boolean {
   return flagOn && hasSessionSecret();
 }
 
-/** Strip trailing slashes so differently-formatted URLs still match. */
-function normalizeUrl(url: string): string {
-  return url.replace(/\/+$/, '');
+/**
+ * The server address settings are stored under. Identity matching ignores
+ * trailing slashes, so every extra one would key another blob of up to
+ * SETTINGS_MAX_BYTES on disk. Clients send the address with or without a
+ * single slash, and both keep the key they have always had.
+ */
+function storageServerUrl(url: string): string {
+  return url.replace(/\/{2,}$/, '/');
 }
 
 /**
@@ -76,17 +91,27 @@ function normalizeUrl(url: string): string {
  * matches. That is the cookie's `accountName` when it has one: a Bearer
  * login claimed with a bare local part must not share `john`'s settings
  * with every other `john` on a multi-domain server.
+ *
+ * A cookie holding a password counts only while the mail server still takes
+ * that password (GHSA-pgpj-r2xr-985r): a revoked app password ends the
+ * settings access it signed in to. When the server can't be asked, the
+ * answer is 'unreachable' rather than a match or a mismatch.
  */
-async function verifyIdentity(username: string, serverUrl: string): Promise<string | null> {
+async function verifyIdentity(username: string, serverUrl: string): Promise<string | null | 'unreachable'> {
   const cookieStore = await cookies();
-  const normalizedServerUrl = normalizeUrl(serverUrl);
+  const normalizedServerUrl = withoutTrailingSlashes(serverUrl);
+  let unreachable = false;
 
   for (let slot = 0; slot < MAX_ACCOUNT_SLOTS; slot++) {
     // The context cookie first: it is the one that knows the account name,
     // and every sign-in path that writes the session cookie writes it too.
-    const ctx = readStalwartAuthContextFromStore(cookieStore, slot);
-    if (ctx && ctx.username === username && normalizeUrl(ctx.serverUrl) === normalizedServerUrl) {
-      return ctx.accountName ?? username;
+    // Neither counts once its session is past the maximum session length.
+    const ctx = await readCurrentStalwartAuthContext(cookieStore, slot);
+    if (ctx && ctx.username === username && withoutTrailingSlashes(ctx.serverUrl) === normalizedServerUrl) {
+      const liveness = await storedCredentialLiveness(ctx.serverUrl, ctx.authHeader);
+      if (liveness === 'valid') return ctx.accountName ?? username;
+      if (liveness === 'unreachable') unreachable = true;
+      continue;
     }
 
     // Remember-me session cookie without a context (older sign-ins). A
@@ -96,15 +121,24 @@ async function verifyIdentity(username: string, serverUrl: string): Promise<stri
     const token = cookieStore.get(sessionCookieName(slot))?.value;
     if (token) {
       const session = decryptSession(token);
-      if (session && session.username === username && normalizeUrl(session.serverUrl) === normalizedServerUrl) {
+      if (session && session.username === username && withoutTrailingSlashes(session.serverUrl) === normalizedServerUrl) {
         if ('token' in session && session.token && !username.includes('@')) continue;
-        return username;
+        if (await rememberedSessionPastMaxAge(session)) continue;
+        const liveness = await storedCredentialLiveness(session.serverUrl, sessionAuthHeader(session));
+        if (liveness === 'valid') return username;
+        if (liveness === 'unreachable') unreachable = true;
       }
     }
   }
 
   // No matching session found (or no cookies at all) → reject
-  return null;
+  return unreachable ? 'unreachable' : null;
+}
+
+function identityFailure(result: string | null): NextResponse {
+  return result === 'unreachable'
+    ? NextResponse.json({ error: 'Mail server unavailable' }, { status: 503 })
+    : NextResponse.json({ error: 'Identity mismatch' }, { status: 403 });
 }
 
 export async function GET(request: NextRequest) {
@@ -119,17 +153,17 @@ export async function GET(request: NextRequest) {
   }
 
   const accountName = await verifyIdentity(username, serverUrl);
-  if (!accountName) {
-    return NextResponse.json({ error: 'Identity mismatch' }, { status: 403 });
-  }
+  if (!accountName || accountName === 'unreachable') return identityFailure(accountName);
 
   try {
-    const settings = await loadUserSettings(accountName, serverUrl);
+    const settings = await loadUserSettings(accountName, storageServerUrl(serverUrl));
     return NextResponse.json({ settings: settings || null });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
+    const message = loggableError(error);
     const code = (error as NodeJS.ErrnoException).code;
     logger.error('Settings load error', { error: message, code });
+    const unavailable = storedDataUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const classified = classifyError(error);
     return NextResponse.json({ error: classified.message }, { status: classified.status });
   }
@@ -154,7 +188,14 @@ export async function POST(request: NextRequest) {
     if (text.length > SETTINGS_MAX_BYTES) {
       return NextResponse.json({ error: 'Settings are too large' }, { status: 413 });
     }
-    const { username, serverUrl, settings } = JSON.parse(text);
+    let body;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return invalidJsonBody();
+    }
+    if (body == null) return invalidJsonBody();
+    const { username, serverUrl, settings } = body;
     if (!username || !serverUrl || !settings) {
       return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
     }
@@ -164,13 +205,13 @@ export async function POST(request: NextRequest) {
     }
 
     const accountName = await verifyIdentity(username, serverUrl);
-    if (!accountName) {
-      return NextResponse.json({ error: 'Identity mismatch' }, { status: 403 });
-    }
+    if (!accountName || accountName === 'unreachable') return identityFailure(accountName);
 
     // Enforce admin policy - strip locked settings so users can't override them
     await configManager.ensureLoaded();
-    const policy = configManager.getPolicy();
+    // With the account's domain scopes applied; group scopes need the
+    // account's session, which only the client has, so the client enforces those.
+    const policy = resolvePolicy(configManager.getPolicy(), { email: accountName, groups: [] }).policy;
     const filteredSettings = { ...settings };
     for (const key of Object.keys(filteredSettings)) {
       const restriction = policy.restrictions[key];
@@ -197,17 +238,26 @@ export async function POST(request: NextRequest) {
 
     // Templates and iCal subscriptions are merged into the stored blob rather
     // than replaced, so a stale tab or device cannot drop ones another added.
-    const stored = await loadUserSettings(accountName, serverUrl);
-    await saveUserSettings(
+    // A setting changed later on another device keeps that value (per-setting
+    // stamps). In one step against what is stored now: two saves at once (two
+    // tabs, two replicas) each keep the other's additions.
+    await updateUserSettings(
       accountName,
-      serverUrl,
-      mergeStoredSubscriptions(stored, mergeStoredTemplates(stored, filteredSettings)),
+      storageServerUrl(serverUrl),
+      (stored) => mergeStoredPluginSync(stored, mergeStoredSubscriptions(
+        stored,
+        mergeStoredTemplates(stored, mergeStoredSettingStamps(stored, filteredSettings)),
+      )),
     );
     return NextResponse.json({ ok: true });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
+    const message = loggableError(error);
     const code = (error as NodeJS.ErrnoException).code;
     logger.error('Settings save error', { error: message, code });
+    // Stored settings that don't decrypt, or no store: write nothing, so
+    // the user's real settings survive and the client keeps its copy.
+    const unavailable = storedDataUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const classified = classifyError(error);
     return NextResponse.json({ error: classified.message }, { status: classified.status });
   }
@@ -223,22 +273,24 @@ export async function DELETE(request: NextRequest) {
   }
 
   try {
-    const { username, serverUrl } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { username, serverUrl } = json;
     if (!username || !serverUrl) {
       return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
     }
 
     const accountName = await verifyIdentity(username, serverUrl);
-    if (!accountName) {
-      return NextResponse.json({ error: 'Identity mismatch' }, { status: 403 });
-    }
+    if (!accountName || accountName === 'unreachable') return identityFailure(accountName);
 
-    await deleteUserSettings(accountName, serverUrl);
+    await deleteUserSettings(accountName, storageServerUrl(serverUrl));
     return NextResponse.json({ ok: true });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
+    const message = loggableError(error);
     const code = (error as NodeJS.ErrnoException).code;
     logger.error('Settings delete error', { error: message, code });
+    const unavailable = storedDataUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const classified = classifyError(error);
     return NextResponse.json({ error: classified.message }, { status: classified.status });
   }

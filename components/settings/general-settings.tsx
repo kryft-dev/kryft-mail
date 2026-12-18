@@ -7,13 +7,17 @@ import { LanguageSettings } from './language-settings';
 import { ProtocolHandlerSettings } from './protocol-handler-settings';
 import { useTour } from '@/components/tour/tour-provider';
 import { Button } from '@/components/ui/button';
-import { PlayCircle } from '@/components/icons';
+import { Play } from '@/components/icons';
 import { IS_LITE } from '@/lib/lite';
 
 /**
  * The General page: language and time, which links the browser hands to
  * Bulwark (the former Default apps tab; its handler routes do not exist in
- * the static Lite build), and the getting-started tour.
+ * the static Lite build, and the desktop app has its own "Default mail app"
+ * row on the Desktop app page instead), and the getting-started tour.
+ * Settings reorg 2026-11-05: the app lock went to Privacy & security, the
+ * desktop app's rows to Desktop app, its updates to About & updates and the
+ * developer tools to Troubleshooting.
  */
 export function GeneralSettings({ supportsCalendar }: { supportsCalendar: boolean }) {
   const tTour = useTranslations('tour');
@@ -34,7 +38,7 @@ export function GeneralSettings({ supportsCalendar }: { supportsCalendar: boolea
             onClick={() => { resetTourCompletion(); startTour(); }}
             className="text-xs h-7"
           >
-            <PlayCircle className="w-3.5 h-3.5 me-1" />
+            <Play className="w-3.5 h-3.5 me-1" />
             {tTour('restart_button')}
           </Button>
         </SettingItem>

@@ -111,7 +111,8 @@ describe('EventModal reminder actions', () => {
     expect(screen.queryByLabelText('alerts.unit')).toBeNull();
     const data = await savedData(onSave);
 
-    expect(data.alerts).toEqual({ after });
+    // Untouched alerts are not sent: the server keeps them as they are.
+    expect(data).not.toHaveProperty('alerts');
   });
 });
 
@@ -142,7 +143,7 @@ describe('EventModal calendar default alerts', () => {
     render(
       <EventModal calendars={withDefaults} defaultDate={new Date('2026-11-20T10:00:00')} defaultCalendarId="cal-1" onSave={onSave} onClose={vi.fn()} />,
     );
-    fireEvent.change(screen.getByPlaceholderText('form.title'), { target: { value: 'Sync' } });
+    fireEvent.change(screen.getByPlaceholderText('form.title_example'), { target: { value: 'Sync' } });
     return onSave;
   }
 
@@ -167,11 +168,11 @@ describe('EventModal calendar default alerts', () => {
   it('shows the defaults for the all-day state and the selected calendar', () => {
     renderNew();
 
-    fireEvent.click(screen.getByLabelText('form.all_day_event'));
+    fireEvent.click(screen.getByLabelText('events.all_day'));
     expect(screen.getByText('alerts.by_email(alerts.days_before(1))')).toBeTruthy();
     expect(screen.queryByText('alerts.minutes_before(15)')).toBeNull();
 
-    fireEvent.click(screen.getByLabelText('form.all_day_event'));
+    fireEvent.click(screen.getByLabelText('events.all_day'));
     fireEvent.change(screen.getByDisplayValue('Work'), { target: { value: 'cal-2' } });
     expect(screen.getByText('alerts.by_email(alerts.hours_before(1))')).toBeTruthy();
   });

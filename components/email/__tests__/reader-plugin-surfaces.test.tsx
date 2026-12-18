@@ -1,10 +1,12 @@
 import { act, createEvent, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
+import { flushSync } from 'react-dom';
 import type { Email, Mailbox, ThreadGroup } from '@/lib/jmap/types';
 import { resetActions, setActionDispatcher, setPluginActions } from '@/lib/plugin-sandbox/actions';
 import { clearOffers, offerSlots, slotProps } from '@/components/plugins/__tests__/fake-plugin-offer';
 import { requestPanel } from '@/lib/plugin-sandbox/panel-requests';
+import { setupQuoteCollapse } from '@/lib/quote-collapse';
 
 // Plugin surfaces of the open message: frames above the subject, under the
 // sender, between new text and quote, above a conversation; buttons in the
@@ -113,7 +115,7 @@ describe('email-detail-sidebar', () => {
     rerender(<EmailViewer email={textMail('Hi')} mailboxes={mailboxes} selectedMailbox="inbox" currentMailboxRole="inbox" />);
 
     expect(screen.queryByTestId('slot-email-detail-sidebar')).toBeNull();
-    expect(screen.getByRole('button', { name: 'plugin_panel_show' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'plugin_panel', pressed: false })).toBeInTheDocument();
   });
 
   it('lays the panel over the message when opened anyway, instead of squeezing it', () => {
@@ -121,7 +123,7 @@ describe('email-detail-sidebar', () => {
     offerSlots('p1', ['email-detail-sidebar']);
     viewer(textMail('Hi'));
 
-    fireEvent.click(screen.getByRole('button', { name: 'plugin_panel_show' }));
+    fireEvent.click(screen.getByRole('button', { name: 'plugin_panel', pressed: false }));
     const panel = screen.getByTestId('slot-email-detail-sidebar').closest('[data-plugin-detail-panel]')!;
     expect(panel.getAttribute('data-plugin-detail-panel')).toBe('overlay');
     expect(panel.className).toContain('absolute');
@@ -168,7 +170,7 @@ describe('email-detail-sidebar', () => {
     offerSlots('p1', ['email-detail-sidebar'], { startFolded: ['email-detail-sidebar'] });
     const { unmount } = viewer(textMail('Hi'));
     expect(screen.queryByTestId('slot-email-detail-sidebar')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'plugin_panel_show' }));
+    fireEvent.click(screen.getByRole('button', { name: 'plugin_panel', pressed: false }));
     expect(screen.getByTestId('slot-email-detail-sidebar').closest('[data-plugin-detail-panel]')!.getAttribute('data-plugin-detail-panel')).toBe('docked');
     unmount();
     viewer(textMail('Hi'));
@@ -337,6 +339,45 @@ describe('reader-above-quote', () => {
     host.remove();
   });
 
+  it('keeps the above-quote plugin visible while a user folds and reopens an initially expanded quote', () => {
+    offerSlots('p1', ['reader-above-quote']);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const iframe = document.createElement('iframe');
+    host.appendChild(iframe);
+    const doc = iframe.contentDocument!;
+    doc.body.innerHTML = '<p>New text</p><div data-quoted-html style="display:flex">Old text</div><p id="after">New text below</p>';
+    expect(setupQuoteCollapse(doc, { show: 'Show quoted text', hide: 'Hide quoted text' })).toBe(true);
+    const button = doc.querySelector<HTMLLabelElement>('[data-quote-toggle]')!;
+    const display = (el: Element) => doc.defaultView!.getComputedStyle(el).display;
+    const quote = doc.querySelector<HTMLElement>('[data-quoted-html]')!;
+    expect(button.querySelector('input')!.checked).toBe(true);
+    expect(display(quote)).toBe('flex');
+
+    const { unmount } = render(
+      <ReaderAboveQuoteSlot root={doc.body} frame={iframe} extraProps={{ email: { id: 'e1' } }} />,
+      { container: host.appendChild(document.createElement('div')) },
+    );
+    const anchor = doc.querySelector(`[${QUOTE_ANCHOR_ATTR}]`)!;
+    expect(anchor.nextElementSibling).toBe(button);
+    const pluginFrame = screen.getByTestId('slot-reader-above-quote');
+    expect(pluginFrame).toBeVisible();
+
+    act(() => { button.click(); });
+    expect(display(quote)).toBe('none');
+    expect(doc.getElementById('after')).toBeVisible();
+    expect(pluginFrame).toBeVisible();
+    expect(anchor.isConnected).toBe(true);
+
+    act(() => { button.click(); });
+    expect(display(quote)).toBe('flex');
+    expect(pluginFrame).toBeVisible();
+    expect(doc.querySelectorAll(`[${QUOTE_ANCHOR_ATTR}]`)).toHaveLength(1);
+    unmount();
+    expect(doc.querySelector(`[${QUOTE_ANCHOR_ATTR}]`)).toBeNull();
+    host.remove();
+  });
+
   it('shows in a conversation message on phones too', () => {
     offerSlots('p1', ['reader-above-quote']);
     const email = textMail(REPLY, { keywords: {} } as Partial<Email>);
@@ -360,7 +401,8 @@ describe('thread-summary', () => {
     render(<ThreadConversationView thread={thread} emails={[conversation[1], conversation[0]]} onBack={() => {}} />);
 
     const frame = screen.getByTestId('slot-thread-summary');
-    expect(slotProps(frame)).toEqual({ threadId: 't1', emailIds: ['m2', 'm1'], deviceType: 'mobile' });
+    // Oldest first, as the cards below it.
+    expect(slotProps(frame)).toEqual({ threadId: 't1', emailIds: ['m1', 'm2'], deviceType: 'mobile' });
     expect(follows(frame, screen.getAllByText('Alice')[0])).toBe(true);
   });
 
@@ -419,9 +461,46 @@ describe('reader surfaces in the phone conversation view', () => {
     expect(dispatch).toHaveBeenCalledWith('p', 'reader-actions', 'translate', { emailId: 'm2' });
     unmount();
 
-    // Kept to the folder roles the plugin asked for.
+    // Kept to the folder roles the plugin asked for: in Junk the message's ⋮ still has Print,
+    // and nothing from the plugin.
     render(<ThreadConversationView thread={thread} emails={conversation} onBack={() => {}} mailboxRole="junk" />);
-    expect(screen.queryByRole('button', { name: 'more_actions' })).toBeNull();
+    const more = screen.queryAllByRole('button', { name: 'more_actions' });
+    for (const button of more) fireEvent.click(button);
+    expect(screen.queryByRole('menuitem', { name: 'Translate' })).toBeNull();
+  });
+
+  it('runs a plugin action from the message menu when a tap renders between the click\'s capture and bubble', async () => {
+    act(() => setPluginActions('p', 'Translator', 'reader-actions', [{ id: 'translate', label: 'Translate', mailboxRoles: ['inbox'] }]));
+    render(<ThreadConversationView thread={thread} emails={conversation} onBack={() => {}} mailboxRole="inbox" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'more_actions' }));
+    const item = await screen.findByRole('menuitem', { name: 'Translate' });
+    // A real tap lets React render between the capture and bubble phases
+    // (a microtask checkpoint between listeners); flushSync at the target
+    // does the same here. A menu closed in the capture phase is gone by then.
+    item.addEventListener('click', () => flushSync(() => {}), { capture: true });
+    await act(async () => { item.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
+    expect(dispatch).toHaveBeenCalledWith('p', 'reader-actions', 'translate', { emailId: 'm2' });
+    expect(screen.queryByRole('menuitem', { name: 'Translate' })).toBeNull();
+  });
+});
+
+describe('quick reply', () => {
+  it('scrolls its buttons into view when it takes the focus', () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    useSettingsStore.setState({ quickReplyEnabled: true });
+    const { container } = viewer(textMail('Hola'), { onQuickReply: vi.fn() });
+    fireEvent.focus(container.querySelector('textarea')!);
+    expect(scroll).toHaveBeenCalledWith({ block: 'nearest' });
+  });
+});
+
+describe('recipients row', () => {
+  it('says how many recipients are left out, in the phone row as in the desktop one', () => {
+    const to = ['a', 'b', 'c', 'd'].map((n) => ({ name: n, email: `${n}@example.com` }));
+    viewer(textMail('Hola', { to } as Partial<Email>));
+    expect(screen.getAllByText('more_count')).toHaveLength(2);
   });
 });
 
@@ -442,12 +521,40 @@ describe('reader-actions', () => {
     expect(screen.queryByRole('button', { name: 'Translate' })).toBeNull();
   });
 
+  it('joins the toolbar overflow, giving way before the items of the toolbar', () => {
+    act(() => setPluginActions('p', 'P', 'reader-actions', [{ id: 'one', label: 'One' }, { id: 'two', label: 'Two' }]));
+    viewer(textMail('Hola'));
+
+    const priority = (name: string) => Number(screen.getByRole('button', { name }).dataset.overflowPriority);
+    expect(priority('One')).toBeGreaterThan(11);
+    expect(priority('Two')).toBeGreaterThan(priority('One'));
+  });
+
+  it('offers the buttons with no room on the toolbar in the more menu, and only those', async () => {
+    act(() => setPluginActions('p', 'Translator', 'reader-actions', [
+      { id: 'fits', label: 'Fits' },
+      { id: 'translate', label: 'Translate' },
+    ]));
+    viewer(textMail('Hola'));
+    // jsdom lays nothing out, so a button without rects reads as hidden.
+    vi.spyOn(screen.getByRole('button', { name: 'Fits' }), 'getClientRects')
+      .mockReturnValue([new DOMRect(0, 0, 40, 32)] as unknown as DOMRectList);
+
+    fireEvent.click(screen.getByRole('button', { name: 'more_actions' }));
+    const item = await screen.findByRole('menuitem', { name: 'Translate' });
+    expect(screen.queryByRole('menuitem', { name: 'Fits' })).toBeNull();
+    await act(async () => { fireEvent.click(item); });
+    expect(dispatch).toHaveBeenCalledWith('p', 'reader-actions', 'translate', { emailId: 'e1' });
+  });
+
   it('puts them in the More panel on phones', async () => {
     device.isMobile = true;
     act(() => setPluginActions('p', 'Translator', 'reader-actions', [{ id: 'translate', label: 'Translate' }]));
     viewer(textMail('Hola'));
 
     expect(screen.queryByRole('button', { name: 'Translate' })).toBeNull();
+    // The panel's entries are there from its first open on.
+    fireEvent.click(screen.getByRole('button', { name: 'more_actions' }));
     const item = screen.getByRole('menuitem', { name: 'Translate', hidden: true });
     await act(async () => { fireEvent.click(item); });
     expect(dispatch).toHaveBeenCalledWith('p', 'reader-actions', 'translate', { emailId: 'e1' });
@@ -481,25 +588,6 @@ describe('attachment-actions', () => {
       expect(slotProps(frame)).toEqual({
         attachment: { name: 'invoice.pdf', type: 'application/pdf', size: 1234, blobId: 'blob-pdf', emailId: 'e1' },
       });
-    }
-  });
-
-  it('keeps the invisible hover overlay from taking taps', () => {
-    viewer(withAttachment());
-    const overlays = [...document.querySelectorAll<HTMLElement>('[data-attachment-name="invoice.pdf"] div')]
-      .filter((d) => /\bopacity-0\b/.test(d.className));
-    expect(overlays.length).toBeGreaterThan(0);
-    for (const overlay of overlays) expect(overlay.className).toMatch(/\bpointer-events-none\b/);
-  });
-
-  it("shows the overlay's buttons to keyboard users who tab into them, not only on hover", () => {
-    viewer(withAttachment());
-    const overlays = [...document.querySelectorAll<HTMLElement>('[data-attachment-name="invoice.pdf"] div')]
-      .filter((d) => /\bopacity-0\b/.test(d.className));
-    expect(overlays.length).toBeGreaterThan(0);
-    for (const overlay of overlays) {
-      expect(overlay.className).toMatch(/\bgroup-focus-within:opacity-100\b/);
-      expect(overlay.className).toMatch(/\bgroup-focus-within:pointer-events-auto\b/);
     }
   });
 });

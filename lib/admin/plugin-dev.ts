@@ -2,9 +2,12 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { builtinModules } from 'node:module';
 import { logger } from '@/lib/logger';
 import type { ServerPlugin } from './plugin-registry';
 import { checkPluginManifest } from '@/lib/extension-package';
+import { EXTENSION_ID_RE } from '@/lib/admin/extension-id';
+import { errorMessage } from '@/lib/error-message';
 
 /**
  * Dev-mode plugin loading.
@@ -32,7 +35,6 @@ export interface DevPluginEntry {
   needsBundle: boolean;
 }
 
-const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9-]*[a-z0-9]$/;
 
 export function getPluginDevDir(): string | null {
   const dir = process.env.PLUGIN_DEV_DIR;
@@ -93,6 +95,9 @@ async function bundleEntrypoint(bundlePath: string): Promise<string> {
     // (`new Function('module', 'exports', 'require', 'React', ...)`).
     format: 'cjs',
     platform: 'neutral',
+    // Neutral leaves mainFields empty, so packages that only declare "main"
+    // or "module" (asn1js, pkijs, ...) would not resolve.
+    mainFields: ['browser', 'module', 'main'],
     write: false,
     logLevel: 'silent',
     sourcemap: 'inline',
@@ -103,6 +108,10 @@ async function bundleEntrypoint(bundlePath: string): Promise<string> {
     external: [
       'react', 'react-dom', 'react-dom/client', 'react/jsx-runtime',
       '@plugin-host',
+      // Browser libraries reach for Node builtins behind runtime checks that
+      // never pass in the sandbox (asmcrypto's require('crypto')). Leave them
+      // out instead of failing the whole bundle.
+      ...builtinModules, ...builtinModules.map((m) => `node:${m}`),
     ],
   });
   const out = result.outputFiles?.[0]?.text;
@@ -123,7 +132,7 @@ export async function readDevBundle(entry: DevPluginEntry): Promise<string> {
   try {
     return await bundleEntrypoint(entry.bundlePath);
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     logger.warn(`[plugin-dev] esbuild failed for ${entry.plugin.id}`, { error: message });
     // Return a module that throws on load so the dev sees the error.
     return `throw new Error(${JSON.stringify(`[plugin-dev:${entry.plugin.id}] esbuild failed: ${message}`)});`;
@@ -148,7 +157,7 @@ async function loadDevPlugin(pluginDir: string): Promise<DevPluginEntry | null> 
     return null;
   }
   const id = asString(manifest.id);
-  if (!PLUGIN_ID_RE.test(id)) {
+  if (!EXTENSION_ID_RE.test(id)) {
     logger.warn(`[plugin-dev] manifest id "${id}" rejected by id regex (${manifestPath})`);
     return null;
   }
@@ -186,7 +195,7 @@ async function loadDevPlugin(pluginDir: string): Promise<DevPluginEntry | null> 
     bundleHash = createHash('sha256').update(bytes).digest('hex');
   } catch (err) {
     logger.warn(`[plugin-dev] failed to hash bundle at ${resolved.bundlePath} for ${id}`, {
-      error: err instanceof Error ? err.message : String(err),
+      error: errorMessage(err),
     });
     return null;
   }
@@ -235,7 +244,7 @@ export async function listDevPlugins(): Promise<DevPluginEntry[]> {
   } catch (error) {
     logger.warn('Failed to read PLUGIN_DEV_DIR', {
       dir,
-      error: error instanceof Error ? error.message : String(error),
+      error: errorMessage(error),
     });
     return [];
   }
@@ -255,7 +264,7 @@ export async function listDevPlugins(): Promise<DevPluginEntry[]> {
 }
 
 export async function getDevPlugin(id: string): Promise<DevPluginEntry | null> {
-  if (!PLUGIN_ID_RE.test(id)) return null;
+  if (!EXTENSION_ID_RE.test(id)) return null;
   const list = await listDevPlugins();
   return list.find(e => e.plugin.id === id) ?? null;
 }

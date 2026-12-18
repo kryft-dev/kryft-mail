@@ -6,10 +6,13 @@ import { JMAPClient } from '@/lib/jmap/client';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import { emailKeyFor, groupEmailsByThread } from '@/lib/thread-utils';
 import { ThreadListItem } from '@/components/email/thread-list-item';
+import { droppedEmailTabs } from '@/components/pro/pro-tab-address';
+import { EMAIL_SOURCES_DRAG_MIME, parseEmailSourcesPayload } from '@/lib/email-drag-payload';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useUIStore } from '@/stores/ui-store';
+import { toast } from '@/stores/toast-store';
 import { useEmailDrag } from '../use-email-drag';
 
 const { startDrag, endDrag } = vi.hoisted(() => ({ startDrag: vi.fn(), endDrag: vi.fn() }));
@@ -125,6 +128,22 @@ function select(emails: Email[]) {
   useEmailStore.setState({ emails, selectedEmailKeys: new Set(emails.map(emailKeyFor)), isUnifiedView: true });
 }
 
+describe('dragging a message from Unified Inbox onto the Pro tab strip', () => {
+  it.each([false, true])('does not lose the dragged source when the namesake is present (list refreshed: %s)', (refresh) => {
+    const target = mail({ subject: 'Dragged', sourceClientAccountId: 'login-b', sourceAccountId: 'primary-b' });
+    const namesake = mail({ subject: 'Not dragged', sourceClientAccountId: 'login-a', sourceAccountId: 'primary-a' });
+    useEmailStore.setState({ emails: [namesake, target], selectedEmailKeys: new Set(), isUnifiedView: true });
+    const { result } = renderHook(() => useEmailDrag({ email: target, sourceMailboxId: '__unified_inbox__' }));
+    const payload = drag(result.current.dragHandlers);
+
+    if (refresh) act(() => useEmailStore.setState({ emails: [namesake] }));
+    const tabs = droppedEmailTabs(parseEmailSourcesPayload(payload.get(EMAIL_SOURCES_DRAG_MIME) ?? ''), 'Message');
+
+    if (refresh) expect(tabs).toEqual([]);
+    else expect(tabs).toMatchObject([{ clientAccountId: 'login-b', accountId: 'primary-b', emailId: target.id }]);
+  });
+});
+
 beforeEach(async () => {
   clients = new Map();
   liveClients = [];
@@ -132,6 +151,7 @@ beforeEach(async () => {
   requests = [];
   startDrag.mockClear();
   endDrag.mockClear();
+  vi.spyOn(toast, 'error').mockImplementation(() => '');
   revoke = vi.fn<(url: string) => void>();
   vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => {
     const url = `blob:synthetic-${objects.size}`;
@@ -187,7 +207,8 @@ describe('message drag blob routing', () => {
     expect(payload.get('DownloadURL')).toMatch(/^message\/rfc822:Hello world.eml:blob:/);
     expect(payload.get('application/x-email-ids')).toBe('["same-id"]');
     expect(payload.get('text/plain')).toBe('Hello world');
-    expect(payload.get('text/uri-list')).toContain('/mail/message/same-id?view=fullscreen');
+    // The link names its login, so the Pro shell opens it too.
+    expect(payload.get('text/uri-list')).toMatch(/\/mail\/message\/same-id\?account=[^&]+&view=fullscreen/);
     expect(startDrag).toHaveBeenLastCalledWith([email], 'inbox');
   });
 
@@ -390,18 +411,6 @@ describe('message drag blob routing', () => {
     expect(revoke).toHaveBeenCalledWith([...objects.keys()][1]);
   });
 
-  it('retains the existing partial-failure gap: failed/missing blobs are silently omitted', async () => {
-    const emails = [mail({ id: 'ok' }), mail({ id: 'failed' }), mail({ id: 'missing', blobId: undefined })];
-    select(emails);
-    fetchMock.mockResolvedValueOnce(blobResponse('successful entry')).mockResolvedValueOnce(new Response(null, { status: 404 }));
-    const { result } = renderHook(() => useEmailDrag({ email: emails[0], sourceMailboxId: 'inbox' }));
-    const payload = await warm(result);
-    const zip = await JSZip.loadAsync(await readBlob(payloadBlob(payload)));
-    expect(Object.keys(zip.files)).toHaveLength(1);
-    expect(await Object.values(zip.files)[0].async('string')).toBe('successful entry');
-    expect(payload.get('DownloadURL')).toMatch(/^application\/zip:emails-3.zip:blob:/);
-  });
-
   it('keeps a pending cold-drag prefetch across dragend and publishes only on the synchronous retry', async () => {
     let finish!: (response: Response) => void;
     fetchMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
@@ -478,12 +487,188 @@ describe('message drag blob routing', () => {
   });
 });
 
+describe('ZIP failure handling and retry', () => {
+  function pair() {
+    return [mail({ id: 'one', blobId: 'one-blob' }), mail({ id: 'two', blobId: 'two-blob' })];
+  }
+
+  function mount(emails = pair()) {
+    select(emails);
+    return renderHook(() => useEmailDrag({ email: emails[0], sourceMailboxId: 'inbox' }));
+  }
+
+  async function expectComplete(payload: Map<string, string>, owner = 'primary-a', auth = authA) {
+    const zip = await JSZip.loadAsync(await readBlob(payloadBlob(payload)));
+    expect(Object.keys(zip.files).sort()).toEqual(['Message [two].eml', 'Message.eml']);
+    expect(await zip.file('Message.eml')!.async('string')).toBe(bytes(owner, auth, 'one-blob'));
+    expect(await zip.file('Message [two].eml')!.async('string')).toBe(bytes(owner, auth, 'two-blob'));
+  }
+
+  it.each([1, 2])('publishes no partial or empty ZIP when %i members fail', async (failures) => {
+    fetchMock.mockResolvedValueOnce(failures === 1 ? blobResponse('OK') : new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const generation = vi.spyOn(JSZip.prototype, 'generateAsync');
+    const { result } = mount();
+    const payload = drag(result.current.dragHandlers);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledExactlyOnceWith('export_email_error'));
+    expect(objects.size).toBe(0);
+    expect(generation).not.toHaveBeenCalled();
+    expect(payload.has('DownloadURL')).toBe(false);
+    expect(payload.get('application/x-email-ids')).toBe('["one","two"]');
+    // A whole conversation ticked: the drop gets what each row action takes of it.
+    expect(startDrag).toHaveBeenLastCalledWith(pair(), 'inbox', expect.any(Function));
+  });
+
+  it.each(['missing blob', 'all missing blobs', 'unavailable client', 'all unavailable clients'])('rejects the entire selection for %s', async (reason) => {
+    const emails = pair().map((email, index) => index === 1 || reason.startsWith('all')
+      ? { ...email, ...(reason.includes('blob') ? { blobId: undefined } : { sourceClientAccountId: 'offline', sourceAccountId: 'shared-offline' }) }
+      : email);
+    const { result } = mount(emails);
+    const calls = fetchMock.mock.calls.length;
+    const payload = drag(result.current.dragHandlers);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledExactlyOnceWith('export_email_error'));
+    expect(objects.size).toBe(0);
+    expect(payload.has('DownloadURL')).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(calls); // Validate before fetching any member.
+  });
+
+  it.each(['insertion', 'generation', 'object URL'])('retries after %s failure and includes every message', async (stage) => {
+    if (stage === 'insertion') vi.spyOn(JSZip.prototype, 'file').mockImplementationOnce(() => { throw new Error('synthetic insertion failure'); });
+    if (stage === 'generation') vi.spyOn(JSZip.prototype, 'generateAsync').mockRejectedValueOnce(new Error('synthetic generation failure'));
+    if (stage === 'object URL') vi.mocked(URL.createObjectURL).mockImplementationOnce(() => { throw new Error('synthetic object URL failure'); });
+    const { result } = mount();
+    const calls = fetchMock.mock.calls.length;
+    const failed = drag(result.current.dragHandlers);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledExactlyOnceWith('export_email_error'));
+    expect(objects.size).toBe(0);
+    expect(failed.has('DownloadURL')).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(calls + 2);
+    const recovered = await warm(result);
+    expect(fetchMock).toHaveBeenCalledTimes(calls + 4);
+    await expectComplete(recovered);
+    expect(failed.has('DownloadURL')).toBe(false); // Never mutate a past DataTransfer.
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([1, 2])('refetches the unchanged selection after %i transient member failures', async (failures) => {
+    fetchMock.mockResolvedValueOnce(failures === 1 ? blobResponse('OK') : new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const { result, unmount } = mount();
+    const calls = fetchMock.mock.calls.length;
+    const failed = drag(result.current.dragHandlers);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(objects.size).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(calls + 2);
+    act(() => result.current.dragHandlers.onDragEnd({} as DragEvent<HTMLDivElement>));
+    unmount();
+    const retry = mount();
+    act(() => retry.result.current.dragHandlers.onPointerEnter?.());
+    await waitFor(() => expect(objects.size).toBe(1));
+    expect(failed.has('DownloadURL')).toBe(false);
+    await expectComplete(drag(retry.result.current.dragHandlers));
+    expect(fetchMock).toHaveBeenCalledTimes(calls + 4);
+    // A complete bundle remains cached across another dragend and row.
+    act(() => retry.result.current.dragHandlers.onDragEnd({} as DragEvent<HTMLDivElement>));
+    const other = renderHook(() => useEmailDrag({ email: pair()[1], sourceMailboxId: 'inbox' }));
+    await expectComplete(await warm(other.result));
+    expect(fetchMock).toHaveBeenCalledTimes(calls + 4);
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['hover', 'drag'])('deduplicates a shared %s build and reports its failure once after rows drag', async (origin) => {
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const emails = pair();
+    const first = mount(emails);
+    const second = renderHook(() => useEmailDrag({ email: emails[1], sourceMailboxId: 'inbox' }));
+    const calls = fetchMock.mock.calls.length;
+    if (origin === 'hover') {
+      act(() => first.result.current.dragHandlers.onPointerEnter?.());
+      act(() => second.result.current.dragHandlers.onPointerEnter?.());
+    }
+    const firstPayload = drag(first.result.current.dragHandlers);
+    const secondPayload = drag(second.result.current.dragHandlers);
+    await waitFor(() => expect(finish).toBeDefined());
+    expect(fetchMock).toHaveBeenCalledTimes(calls + 2);
+    expect(toast.error).not.toHaveBeenCalled();
+    act(() => first.result.current.dragHandlers.onDragEnd({} as DragEvent<HTMLDivElement>));
+    await act(async () => { finish(new Response(null, { status: 503 })); });
+    await waitFor(() => expect(toast.error).toHaveBeenCalledExactlyOnceWith('export_email_error'));
+    expect(objects.size).toBe(0);
+    expect(firstPayload.has('DownloadURL')).toBe(false);
+    expect(secondPayload.has('DownloadURL')).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(calls + 2); // No automatic retry.
+  });
+
+  it('keeps repeated passive hover failures silent and reports only a failed drag attempt', async () => {
+    fetchMock.mockImplementation(async () => new Response(null, { status: 503 }));
+    const { result } = mount();
+    const calls = fetchMock.mock.calls.length;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      act(() => result.current.dragHandlers.onPointerEnter?.());
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(calls + 2 * attempt));
+      await act(async () => { await Promise.resolve(); });
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(objects.size).toBe(0);
+    }
+    drag(result.current.dragHandlers);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledExactlyOnceWith('export_email_error'));
+    expect(fetchMock).toHaveBeenCalledTimes(calls + 8);
+  });
+
+  it('retries a failed hover on drag without notifying when that attempt succeeds', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const { result } = mount();
+    const calls = fetchMock.mock.calls.length;
+    act(() => result.current.dragHandlers.onPointerEnter?.());
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(calls + 2));
+    await act(async () => { await Promise.resolve(); });
+    expect(toast.error).not.toHaveBeenCalled();
+    const cold = drag(result.current.dragHandlers);
+    expect(cold.has('DownloadURL')).toBe(false);
+    await waitFor(() => expect(objects.size).toBe(1));
+    expect(fetchMock).toHaveBeenCalledTimes(calls + 4);
+    expect(cold.has('DownloadURL')).toBe(false);
+    await expectComplete(drag(result.current.dragHandlers));
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it.each(['pending', 'ready'])('does not let an old failure clear or notify over a newer %s bundle', async (status) => {
+    let finishOld!: (response: Response) => void;
+    let finishNew!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }));
+    const { result } = mount();
+    drag(result.current.dragHandlers);
+    await waitFor(() => expect(finishOld).toBeDefined());
+    browse('next-owner', 'login-b');
+    fetchMock.mockImplementationOnce(() => new Promise(resolve => { finishNew = resolve; }));
+    drag(result.current.dragHandlers);
+    await waitFor(() => expect(finishNew).toBeDefined());
+    const calls = fetchMock.mock.calls.length;
+    if (status === 'ready') {
+      await act(async () => { finishNew(blobResponse(bytes('next-owner', authB, 'one-blob'))); });
+      await waitFor(() => expect(objects.size).toBe(1));
+    }
+    await act(async () => { finishOld(new Response(null, { status: 503 })); });
+    expect(toast.error).not.toHaveBeenCalled();
+    const payload = drag(result.current.dragHandlers);
+    expect(fetchMock).toHaveBeenCalledTimes(calls);
+    if (status === 'pending') {
+      expect(payload.has('DownloadURL')).toBe(false);
+      await act(async () => { finishNew(blobResponse(bytes('next-owner', authB, 'one-blob'))); });
+    }
+    await expectComplete(await warm(result), 'next-owner', authB);
+    expect(fetchMock).toHaveBeenCalledTimes(calls);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+});
+
 // Render the actual row component and real drag/JMAP hooks. Only DataTransfer
 // and the network are synthetic; do not call the hook's pointer handler here.
 describe('message row drag hover wiring', () => {
   beforeEach(() => {
     useSettingsStore.setState({ interfaceLayout: 'default', mailLayout: 'split', density: 'regular', hoverActions: ['delete'] });
-    useUIStore.setState({ isMobile: false, isTablet: false, isDesktop: true });
+    useUIStore.setState({ isMobile: false, isCompact: false, isDesktop: true });
   });
 
   function renderRows(emails: Email[]) {
@@ -520,7 +705,7 @@ describe('message row drag hover wiring', () => {
     const { payload, dataTransfer } = rowDrag(row);
     expect(payload.has('DownloadURL')).toBe(true); // synchronous dragstart
     expect(dataTransfer.effectAllowed).toBe('copyMove');
-    expect(startDrag).toHaveBeenLastCalledWith(expect.arrayContaining(emails), 'inbox');
+    expect(startDrag).toHaveBeenLastCalledWith(expect.arrayContaining(emails), 'inbox', ...(kind === 'thread header' ? [expect.any(Function)] : []));
     if (kind === 'single message') {
       expect(await text(payloadBlob(payload))).toBe(bytes('shared-b', authB));
     } else {
@@ -565,5 +750,33 @@ describe('message row drag hover wiring', () => {
     const retry = rowDrag(row);
     expect(retry.payload.get('DownloadURL')).toMatch(/^message\/rfc822:Message.eml:blob:/);
     expect(await text(payloadBlob(retry.payload))).toBe(bytes('shared-b', authB));
+  });
+
+  it("in the desktop app an Alt drag is the OS's own with the real bytes, and a plain one stays the page's", async () => {
+    const email = mail({ subject: 'Hello world' });
+    const nativeDrag = vi.fn(async (_files: { name: string; data: Uint8Array }[]) => true);
+    window.bulwarkDesktop = { version: 1, platform: 'win32', os: { startDrag: nativeDrag } } as never;
+    const { result } = renderHook(() => useEmailDrag({ email, sourceMailboxId: 'inbox' }));
+    await warm(result);
+    try {
+      startDrag.mockClear();
+      // Plain: still a move to a folder, still DownloadURL for Explorer.
+      expect(drag(result.current.dragHandlers).has('DownloadURL')).toBe(true);
+      expect(startDrag).toHaveBeenCalled();
+      expect(nativeDrag).not.toHaveBeenCalled();
+
+      startDrag.mockClear();
+      const preventDefault = vi.fn();
+      const dataTransfer = { setData: vi.fn(), setDragImage: vi.fn(), effectAllowed: '' };
+      act(() => result.current.dragHandlers.onDragStart({ altKey: true, preventDefault, dataTransfer } as unknown as DragEvent<HTMLDivElement>));
+      expect(preventDefault).toHaveBeenCalled();
+      expect(startDrag).not.toHaveBeenCalled();
+      await waitFor(() => expect(nativeDrag).toHaveBeenCalled(), { container: document.createElement('div') });
+      const [files] = nativeDrag.mock.calls[0];
+      expect(files[0].name).toBe('Hello world.eml');
+      expect(new TextDecoder().decode(files[0].data)).toBe(bytes('primary-a', authA));
+    } finally {
+      window.bulwarkDesktop = undefined;
+    }
   });
 });

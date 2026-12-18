@@ -1,4 +1,4 @@
-import { parseHtmlSafely } from '@/lib/email-sanitization';
+import { parseHtmlSafely } from '@/lib/email-text';
 
 // Block-level tags whose boundaries become line breaks in the plain-text
 // rendering. Without this, the DOM's textContent would run every block
@@ -61,6 +61,14 @@ export interface HtmlToPlainTextOptions {
    * the text part of a reply could not tell the reply from the quote.
    */
   mailMarkup?: boolean;
+  /**
+   * Write an image as this text ("[Image: a red bicycle]"), from its alt
+   * text. Images without alt text, and decorative ones (alt=""), are left
+   * out. Without it, images are left out.
+   */
+  imageAlt?: (alt: string) => string;
+  /** Write a link as `text <href>`. Off, only its text is kept. Default on. */
+  includeLinkTargets?: boolean;
 }
 
 function normalizeLineBreaks(value: string): string {
@@ -82,8 +90,11 @@ function normalizeLineBreaks(value: string): string {
  * is the href. Used to derive the text/plain alternative of an HTML email.
  */
 export function htmlToPlainText(html: string, options: HtmlToPlainTextOptions = {}): string {
-  const { paragraphSpacing = false, mailMarkup = false } = options;
-  const document = parseHtmlSafely(html);
+  return nodesToPlainText(parseHtmlSafely(html).body.childNodes, options);
+}
+
+function nodesToPlainText(nodes: NodeListOf<ChildNode>, options: HtmlToPlainTextOptions): string {
+  const { paragraphSpacing = false, mailMarkup = false, includeLinkTargets = true } = options;
   const chunks: string[] = [];
 
   const appendText = (value: string) => {
@@ -135,13 +146,22 @@ export function htmlToPlainText(html: string, options: HtmlToPlainTextOptions = 
     const element = node as HTMLElement;
     const tagName = element.tagName.toLowerCase();
 
+    // A mail's own CSS and scripts are not part of what it says.
+    if (tagName === 'style' || tagName === 'script') return;
+
+    if (tagName === 'img') {
+      const alt = element.getAttribute('alt')?.replace(/\s+/g, ' ').trim();
+      if (alt && options.imageAlt) appendText(options.imageAlt(alt));
+      return;
+    }
+
     if (tagName === 'br') {
       // Additive so consecutive <br> can form a blank line (capped by normalize).
       if (chunks.length > 0) chunks.push('\n');
       return;
     }
 
-    if (tagName === 'a') {
+    if (tagName === 'a' && includeLinkTargets) {
       const text = element.textContent?.replace(/\s+/g, ' ').trim() || '';
       const href = element.getAttribute('href')?.trim() || '';
       const normalizedHref = href.replace(/^mailto:/i, '');
@@ -164,7 +184,9 @@ export function htmlToPlainText(html: string, options: HtmlToPlainTextOptions = 
     const isBlock = BLOCK_TAGS.has(tagName);
 
     if (mailMarkup && (tagName === 'blockquote' || element.hasAttribute('data-quoted-html'))) {
-      const quoted = htmlToPlainText(element.innerHTML, options);
+      // The quote's own nodes: parsing its innerHTML again made each level
+      // re-read everything inside it, quadratic in a deeply nested reply.
+      const quoted = nodesToPlainText(element.childNodes, options);
       if (quoted) {
         ensureNewlines(separator);
         chunks.push(quoted.split('\n').map((line) => (line ? `> ${line}` : '>')).join('\n'));
@@ -199,6 +221,6 @@ export function htmlToPlainText(html: string, options: HtmlToPlainTextOptions = 
     }
   };
 
-  Array.from(document.body.childNodes).forEach(walk);
+  Array.from(nodes).forEach(walk);
   return normalizeLineBreaks(chunks.join(''));
 }

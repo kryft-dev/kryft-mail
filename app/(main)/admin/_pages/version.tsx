@@ -6,17 +6,20 @@ import {
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
-  ShieldAlert,
-  ExternalLink,
+  ExternalLink, ArrowUpCircle,
 } from '@/components/icons';
 import { SettingsSection, SettingItem } from '@/components/settings/settings-section';
 import { Button } from '@/components/ui/button';
 import { AdminPageHeader } from '@/components/admin/page-header';
+import { EmptyState } from '@/components/admin/empty-state';
+import { AdminBodySkeleton } from '@/components/boot-skeleton/admin-skeleton';
 import { Badge, type BadgeTone } from '@/components/admin/badge';
-import { Flash, useFlash } from '@/components/admin/flash-message';
-import { adminPageDef } from '@/lib/admin/admin-nav';
+import { useAdminFeedback } from '@/components/admin/feedback';
+
 import { apiFetch } from '@/lib/browser-navigation';
 import type { UpdateStatus, UpdateSeverity } from '@/lib/version-check/types';
+import { useAdminNavText } from '@/components/admin/admin-nav-text';
+import { timeAgo } from './time-text';
 
 interface VersionAdminStatus {
   current: string;
@@ -24,34 +27,21 @@ interface VersionAdminStatus {
   endpoint: string;
   defaultEndpoint: string;
   disabledByEnv: boolean;
+  disabledByNoThirdPartyTraffic?: boolean;
   lastCheckedAt: string | null;
   lastSuccessAt: string | null;
   nextScheduledAt: string | null;
   status: UpdateStatus | null;
 }
 
-const PAGE = adminPageDef('version');
-
-function timeAgo(iso: string | null): string {
-  if (!iso) return 'never';
-  const d = Date.now() - new Date(iso).getTime();
-  if (d < 0) return new Date(iso).toLocaleString();
-  const m = Math.floor(d / 60000);
-  if (m < 1) return 'just now';
-  if (m < 60) return `${m} min ago`;
-  const h = Math.floor(m / 60);
-  if (h < 48) return `${h} hours ago`;
-  return `${Math.floor(h / 24)} days ago`;
-}
-
 function severityChip(severity: UpdateSeverity): { label: string; tone: BadgeTone; Icon: typeof CheckCircle2 } {
   switch (severity) {
     case 'security':
-      return { label: 'Security update', tone: 'danger', Icon: ShieldAlert };
+      return { label: 'Security update', tone: 'danger', Icon: AlertTriangle };
     case 'deprecated':
-      return { label: 'Deprecated', tone: 'danger', Icon: ShieldAlert };
+      return { label: 'Deprecated', tone: 'danger', Icon: AlertTriangle };
     case 'normal':
-      return { label: 'Update available', tone: 'warning', Icon: AlertTriangle };
+      return { label: 'Update available', tone: 'warning', Icon: ArrowUpCircle };
     case 'unknown':
       return { label: 'Unknown', tone: 'muted', Icon: AlertTriangle };
     case 'none':
@@ -61,10 +51,11 @@ function severityChip(severity: UpdateSeverity): { label: string; tone: BadgeTon
 }
 
 export function VersionPage() {
+  const nav = useAdminNavText();
   const [data, setData] = useState<VersionAdminStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [checking, setChecking] = useState(false);
-  const [message, setMessage] = useFlash();
+  const setMessage = useAdminFeedback();
 
   async function refresh(): Promise<void> {
     setLoading(true);
@@ -101,8 +92,8 @@ export function VersionPage() {
 
   const header = (
     <AdminPageHeader
-      title={PAGE.label}
-      description={PAGE.description}
+      title={nav.page('version')}
+      description={nav.description('version')}
       actions={(
         <Button type="button" size="sm" className="gap-2" disabled={checking || loading} onClick={() => void checkNow()}>
           {checking ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
@@ -112,13 +103,24 @@ export function VersionPage() {
     />
   );
 
-  if (loading || !data) {
+  if (!loading && !data) {
     return (
       <div>
         {header}
-        <div className="flex items-center justify-center py-10 text-sm text-muted-foreground">
-          <Loader2 className="me-2 h-4 w-4 animate-spin" /> Loading
-        </div>
+        <EmptyState
+          title="Could not load the update status"
+          action={<Button type="button" size="sm" onClick={() => void refresh()}>Retry</Button>}
+        />
+      </div>
+    );
+  }
+
+  // A refresh after a check keeps the page, and with it the scroll position.
+  if (!data) {
+    return (
+      <div>
+        {header}
+        <AdminBodySkeleton status="Loading" />
       </div>
     );
   }
@@ -133,10 +135,9 @@ export function VersionPage() {
     <div>
       {header}
 
-      <Flash message={message} onDismiss={() => setMessage(null)} />
 
       <div className="space-y-10">
-        <SettingsSection id="status" title="Status">
+        <SettingsSection id="status" title={nav.section('version', 'status')}>
           <SettingItem label="Severity">
             <Badge tone={chip.tone} icon={<ChipIcon className="h-3 w-3" />}>{chip.label}</Badge>
           </SettingItem>
@@ -166,7 +167,7 @@ export function VersionPage() {
           )}
         </SettingsSection>
 
-        <SettingsSection id="schedule" title="Schedule" description="Hourly polling with ±5 minute jitter.">
+        <SettingsSection id="schedule" title={nav.section('version', 'schedule')} description="Hourly polling with ±5 minute jitter.">
           <SettingItem label="Last checked">
             <span className="text-sm text-foreground">{timeAgo(data.lastCheckedAt)}</span>
           </SettingItem>
@@ -185,7 +186,7 @@ export function VersionPage() {
 
         <SettingsSection
           id="source"
-          title="Source"
+          title={nav.section('version', 'source')}
           description="Hourly check against the Bulwark version server. Severity is decided server-side and disable with BULWARK_UPDATE_CHECK=off."
         >
           <SettingItem
@@ -206,6 +207,11 @@ export function VersionPage() {
               {data.disabledByEnv ? 'Yes' : 'No'}
             </span>
           </SettingItem>
+          {data.disabledByNoThirdPartyTraffic && (
+            <SettingItem label="Off: no third-party traffic" description="NO_THIRD_PARTY_TRAFFIC is on, so this server never asks the version endpoint. See Users > Security.">
+              <span className="text-sm font-medium text-amber-600 dark:text-amber-400">Yes</span>
+            </SettingItem>
+          )}
         </SettingsSection>
       </div>
     </div>

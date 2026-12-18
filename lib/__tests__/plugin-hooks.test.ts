@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { HookBus, pluginErrorTracker, removeAllPluginHooks, clearAllHooks, emailHooks, calendarHooks, isExternalAttachmentResult, setHookDialogGate, renderHooks } from '../plugin-hooks';
+import { removeAllPluginHooks, clearAllHooks, emailHooks, calendarHooks, isExternalAttachmentResult, renderHooks } from '../plugin-hooks';
+import { HookBus, pluginErrorTracker, setHookDialogGate } from '../plugin-hook-bus';
 import { awaitPrompt, hasDialogFor, head, resolveHead, whenNoDialogFor, resetDialogLimits } from '../plugin-sandbox/host-dialog';
 import type { CalendarEventFormView } from '../plugin-types';
 
@@ -265,6 +266,25 @@ describe('onBeforeBlobUpload offload budget', () => {
       expect(isExternalAttachmentResult(await pending)).toBe(true);
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('onBeforeCalendarAlert budget', () => {
+  it('shows the reminder after 5s when a plugin hangs, not after the dialog budget', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      calendarHooks.onBeforeCalendarAlert.register('hung', () => new Promise(() => {}));
+      let allowed: boolean | undefined;
+      void calendarHooks.onBeforeCalendarAlert.intercept({ id: 'a1', taskId: 't1' }).then((a) => { allowed = a; });
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(allowed).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(allowed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
     }
   });
 });

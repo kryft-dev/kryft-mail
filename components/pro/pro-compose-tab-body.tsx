@@ -10,9 +10,16 @@ import { useAccountStore } from "@/stores/account-store";
 import { resolveComposeAccountEmail } from "@/lib/reply-identity";
 import { toast } from "@/stores/toast-store";
 import { useProTabStore, registerProTabCloseInterceptor, type ProComposeTabData } from "@/stores/pro-tab-store";
-import { debug } from "@/lib/debug";
-import { threadKeyFor } from "@/lib/thread-utils";
+import { planArchiveAfterReply } from "@/lib/archive-after-reply";
+import { markOriginal, replyAnswer, replyKeyword, useReplySettlement } from "@/lib/outgoing/held-sends";
+import { refreshRepliedThread } from "@/lib/replied-thread";
+import { formatRejectedRecipients } from "@/lib/jmap/email-submission";
 import { announceSent } from "@/lib/plugin-after-send";
+import { sendComposerMessage } from "@/lib/outgoing/send-composer-message";
+import { clientForLogin } from "@/lib/login-client";
+import { discardSavedDraft } from "@/lib/compose/discard-saved-draft";
+import { usePopoutsAvailable } from "@/hooks/use-popouts-available";
+import { openComposerWindow } from "@/lib/popout/open";
 
 interface ProComposeTabBodyProps {
   tabId: string;
@@ -27,6 +34,7 @@ interface ProComposeTabBodyProps {
  */
 export function ProComposeTabBody({ tabId, data }: ProComposeTabBodyProps) {
   const t = useTranslations();
+  const settleReply = useReplySettlement();
   const client = useAuthStore((s) => s.client);
   const sendEmail = useEmailStore((s) => s.sendEmail);
   const refreshCurrentMailbox = useEmailStore((s) => s.refreshCurrentMailbox);
@@ -55,62 +63,71 @@ export function ProComposeTabBody({ tabId, data }: ProComposeTabBodyProps) {
   }, [client, refreshScheduledMetadata, isScheduledView, fetchScheduledEmails, closeTab]);
 
   const handleSend = useCallback(async (sendData: Parameters<NonNullable<React.ComponentProps<typeof EmailComposer>['onSend']>>[0]) => {
-    if (!client) return;
+    // Nothing is sent: the composer keeps what only goes once the mail is out.
+    if (!client) return false;
     // The Pro From dropdown lists identities from every connected account, so
     // the chosen identity may belong to a different account than the active
     // one. Submit through that account's own client - the identity id is only
     // valid on its own server, and submitting on the active account's session
     // makes the server sign with the wrong DKIM key (#461). The draft was
     // already saved against the same account by the composer.
-    const sendClient = sendData.localAccountId
-      ? (useAuthStore.getState().getClientForAccount(sendData.localAccountId) ?? client)
-      : client;
+    const sendClient = clientForLogin(sendData.localAccountId, client);
+    // That login has no client: nothing leaves through another login, which
+    // would send it as its own user. The composer keeps the message.
+    if (!sendClient) {
+      toast.error(t('notifications.error_sending'), t('notifications.not_connected'));
+      return false;
+    }
     // See the inline composer's handleEmailSend: a resolved onSend tells the
     // composer the message is gone and it clears itself, so a genuine send
     // failure has to propagate rather than be logged away (#702).
     let submitted = false;
     try {
-      const result = await sendEmail(
-        sendClient,
-        sendData.to,
-        sendData.subject,
-        sendData.body,
-        sendData.cc,
-        sendData.bcc,
-        sendData.identityId,
-        sendData.fromEmail,
-        sendData.draftId,
-        sendData.fromName,
-        sendData.htmlBody,
-        sendData.attachments,
-        sendData.inReplyTo,
-        sendData.references,
-        sendData.delayedUntil,
-        sendData.envelopeMailFrom,
-        { localAccountId: sendData.localAccountId },
-      );
+      // The composer's whole options, as the mail page passes them: the tab
+      // used to send without priority, read receipt, DSN, REQUIRETLS, plugin
+      // headers and the classification label.
+      const mode = data.initialData?.mode ?? data.mode;
+      const answers = replyAnswer(data.sourceEmailId ?? undefined, mode, data.sourceEmailSource ?? undefined);
+      const result = await sendComposerMessage(sendEmail, sendClient, { ...sendData, answers });
       submitted = true;
-      announceSent(result, sendData);
+      if (result.filingError) {
+        // The mail went out, but filing it to Sent or removing the old draft
+        // was refused: a stale draft row is no failed send to send again (#592).
+        toast.warning(t('email_composer.send_filing_warning'));
+      }
+      if (result.rejectedRecipients?.length) {
+        // As in the inline composer: nothing else would say who never gets it (#1123).
+        toast.warning(t('email_composer.send_some_recipients_rejected'), {
+          message: formatRejectedRecipients(result.rejectedRecipients),
+          duration: 15000,
+        });
+      }
+      announceSent(result, sendData, sendClient);
+
+      const keyword = replyKeyword(mode);
+      const original = data.sourceEmailId;
+      if (original && keyword) {
+        const source = data.sourceEmailSource ?? undefined;
+        const archive = planArchiveAfterReply({
+          mode,
+          email: null,
+          emailId: original,
+          client: clientForLogin(source?.clientAccountId, client),
+          accountId: source?.accountId,
+        });
+        await settleReply(sendClient, result, () => markOriginal(client, original, keyword, source, result),
+          archive && (async () => {
+            // The tab can outlive the original row. Resolve its conversation
+            // only after Undo, in the account the message came from.
+            const [row] = await archive.client.getEmailFields([original], ['id', 'threadId', 'keywords']);
+            if (!row || (row.keywords as Record<string, boolean> | undefined)?.$draft) return null;
+            return { ...archive, threadId: typeof row.threadId === 'string' ? row.threadId : undefined };
+          }), undefined, answers);
+      }
 
       if (result.scheduled) {
         await handleScheduledSendCreated();
         return;
-      }
-
-      // Mark the original message as $answered / $forwarded so the standard
-      // viewer and list reflect the action (same behaviour as inline compose).
-      if (data.sourceEmailId && (data.mode === 'reply' || data.mode === 'replyAll')) {
-        try {
-          await useEmailStore.getState().markEmailKeyword(client, data.sourceEmailId, '$answered');
-        } catch (e) {
-          debug.error('Failed to set $answered keyword:', e);
-        }
-      } else if (data.sourceEmailId && data.mode === 'forward') {
-        try {
-          await useEmailStore.getState().markEmailKeyword(client, data.sourceEmailId, '$forwarded');
-        } catch (e) {
-          debug.error('Failed to set $forwarded keyword:', e);
-        }
       }
 
       // Refresh the currently-active mail list so the new sent message /
@@ -118,21 +135,9 @@ export function ProComposeTabBody({ tabId, data }: ProComposeTabBodyProps) {
       await refreshCurrentMailbox(client);
       // Re-fetch the replied thread's cross-folder data so the expanded
       // view shows the newly sent reply without collapsing.
-      if (data.sourceEmailId) {
-        const emailState = useEmailStore.getState();
-        const repliedEmail = emailState.emails.find(e => e.id === data.sourceEmailId);
-        if (repliedEmail?.threadId && emailState.expandedThreadIds.has(threadKeyFor(repliedEmail))) {
-          const accountId = client.getAccountId();
-          const fullEmails = await client.getThreadEmails(repliedEmail.threadId, accountId);
-          if (fullEmails.length > 0) {
-            useEmailStore.setState((state) => {
-              const c = new Map(state.threadEmailsCache);
-              c.set(threadKeyFor(repliedEmail), fullEmails);
-              return { threadEmailsCache: c };
-            });
-          }
-        }
-      }
+      // The answered message's own conversation, read where that message
+      // is: another row of the list with its id is another account's.
+      if (data.sourceEmailId) await refreshRepliedThread(data.sourceEmailId, data.sourceEmailSource, client);
       closeTab(tabIdRef.current);
     } catch (error) {
       console.error('Failed to send email:', error);
@@ -140,7 +145,7 @@ export function ProComposeTabBody({ tabId, data }: ProComposeTabBodyProps) {
       if (!submitted) throw error;
       toast.error(t('notifications.error_sending'));
     }
-  }, [client, sendEmail, closeTab, data.sourceEmailId, data.mode, t, handleScheduledSendCreated, refreshCurrentMailbox]);
+  }, [client, sendEmail, closeTab, data.sourceEmailId, data.sourceEmailSource, data.mode, data.initialData?.mode, settleReply, t, handleScheduledSendCreated, refreshCurrentMailbox]);
 
   const handleClose = useCallback(() => {
     closeTab(tabIdRef.current);
@@ -160,33 +165,25 @@ export function ProComposeTabBody({ tabId, data }: ProComposeTabBodyProps) {
     });
   }, [closeTab]);
 
-  const handleDiscardDraft = useCallback(async (draftId: string) => {
+  const handleDiscardDraft = useCallback(async (draftId: string, draft?: { accountId?: string; localAccountId?: string }) => {
     if (!client) return;
-    try {
-      await client.deleteEmail(draftId);
-    } catch (error) {
-      console.error('Failed to discard draft:', error);
-    }
-  }, [client]);
+    // As the mail page's discard: through the login the draft was saved with.
+    await discardSavedDraft(draftId, draft, client, () => toast.error(t('email_composer.discard_signed_out')));
+  }, [client, t]);
 
   const handleSaveState = useCallback((state: ComposerDraftData) => {
     updateComposeDraft(tabIdRef.current, state);
-    // Keep the tab title in sync with the working subject.
-    const subject = state.subject?.trim() || t('email_composer.new_message');
-    updateTabTitle(tabIdRef.current, subject);
-  }, [updateComposeDraft, updateTabTitle, t]);
+  }, [updateComposeDraft]);
 
-  // On first mount, ensure the tab title matches whatever subject we were
-  // initialised with (replies start with "Re: …", forwards with "Fwd: …").
-  useEffect(() => {
-    const initialSubject = data.initialData?.subject?.trim()
-      ?? data.replyTo?.subject
-      ?? '';
-    const title = initialSubject || t('email_composer.new_message');
-    updateTabTitle(tabIdRef.current, title);
-    // Run once on mount only.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // The tab's title is the subject as it is typed, so several open compose
+  // tabs can be told apart. replyTo is no source for it: the mail tab fills
+  // that in from the selected message for a new message too.
+  const newMessageTitle = t('email_composer.new_message');
+  const handleSubjectChange = useCallback((subject: string) => {
+    updateTabTitle(tabIdRef.current, subject.trim() || newMessageTitle);
+  }, [updateTabTitle, newMessageTitle]);
+
+  const popoutsOn = usePopoutsAvailable();
 
   // Mirrors the standard shell (see the same prop in `components/mail/mail-app.tsx`).
   // Without it `mode === 'compose'` resolves `findComposeIdentityId(identities,
@@ -210,6 +207,22 @@ export function ProComposeTabBody({ tabId, data }: ProComposeTabBodyProps) {
     );
   });
 
+  const popOut = useCallback(() => {
+    const target = openComposerWindow(useAuthStore.getState().activeAccountId);
+    if (!target) return null;
+    return {
+      cancel: target.cancel,
+      handOver: (state: ComposerDraftData) => target.handOver({
+        mode: state.mode,
+        replyTo: state.replyTo,
+        initialData: state,
+        sourceEmailId: data.sourceEmailId,
+        sourceEmailSource: data.sourceEmailSource,
+        composeFromAccountEmail,
+      }),
+    };
+  }, [composeFromAccountEmail, data.sourceEmailId, data.sourceEmailSource]);
+
   return (
     <div className="flex h-full w-full flex-col bg-background">
       <ErrorBoundary fallback={ComposerErrorFallback}>
@@ -220,6 +233,7 @@ export function ProComposeTabBody({ tabId, data }: ProComposeTabBodyProps) {
           initialDraftText={data.initialDraftText}
           initialData={data.initialData}
           prefill={data.prefill}
+          initialFiles={data.initialFiles}
           sessionKey={`pro-${tabId}-${data.sessionId}`}
           sourceEmailId={data.sourceEmailId ?? undefined}
           composeFromAccountEmail={composeFromAccountEmail}
@@ -229,6 +243,8 @@ export function ProComposeTabBody({ tabId, data }: ProComposeTabBodyProps) {
           requestCloseRef={requestCloseRef}
           onDiscardDraft={handleDiscardDraft}
           onSaveState={handleSaveState}
+          popOut={popoutsOn ? popOut : undefined}
+          onSubjectChange={handleSubjectChange}
           className="flex-1"
         />
       </ErrorBoundary>

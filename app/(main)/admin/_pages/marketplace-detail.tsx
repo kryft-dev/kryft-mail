@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback } from 'react';
 import {
   ArrowUpCircle,
   Download,
@@ -13,8 +13,6 @@ import {
   Settings as SettingsIcon,
   ExternalLink,
   Shield,
-  ShieldAlert,
-  ShieldCheck,
   AlertTriangle,
   FileCode,
   ChevronDown,
@@ -22,21 +20,31 @@ import {
   RotateCcw,
   Ban,
   Info,
-  Eye,
+  Eye, RosetteDiscountCheck,
 } from '@/components/icons';
 import { apiFetch } from '@/lib/browser-navigation';
 import { compareVersions, isVersionSatisfied } from '@/lib/version-compare';
 import type { MarketplaceListing } from '@/lib/admin/marketplace-directory';
 import { adminPath } from '@/lib/admin/admin-nav';
-import { cn } from '@/lib/utils';
+import { declaredPermissions, HIGH_RISK_PERMISSIONS } from '@/lib/plugin-sandbox/permission-text';
+import { cn } from '@/lib/cn';
 import { SettingsSection } from '@/components/settings/settings-section';
 import { Button } from '@/components/ui/button';
 import { AdminPageHeader } from '@/components/admin/page-header';
 import { AdminLink } from '@/components/admin/admin-link';
 import { AdminButtonLink } from '@/components/admin/button-link';
 import { Badge } from '@/components/admin/badge';
-import { Flash, useFlash } from '@/components/admin/flash-message';
-import { installVersion } from './marketplace';
+import { ScreenshotGallery } from '@/components/admin/screenshot-gallery';
+import { useAdminFeedback } from '@/components/admin/feedback';
+import { installVersion, rollbackVersion, withdrawnNote } from './marketplace';
+import { offerToTurnOnPlugins, turnOnNote, type TurnOnOutcome } from './turn-on-plugins';
+import { pluginTypeLabel } from './plugin-type-label';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { useConfirmDialog } from '@/hooks/use-confirm-dialog';
+import { useLatestRequest } from '@/hooks/use-latest-request';
+import { scrollBehavior } from '@/lib/reduced-motion';
+import { ChangelogBadges, ChangelogEntries, ChangelogNotes, type ChangelogFlags } from '@/components/admin/changelog';
+import { versionsBetween } from '@/lib/admin/changelog-range';
 
 const CURRENT_APP_VERSION = process.env.NEXT_PUBLIC_APP_VERSION || '0.0.0';
 
@@ -51,6 +59,7 @@ interface VersionRow {
   sha256: string;
   yanked: { at: string; reason: string | null } | null;
   changelog: string | null;
+  notes: ChangelogFlags | null;
   downloads: number;
   signed: boolean;
   commit: string | null;
@@ -70,6 +79,8 @@ interface HistoryEntry {
   version: string;
   savedAt: string;
   contentHash: string;
+  /** Whether the directory had withdrawn it when it was installed (lib/admin/extension-history.ts). */
+  withdrawn?: { reason: string | null } | 'unknown';
 }
 
 interface PreviewData {
@@ -90,6 +101,8 @@ interface PreviewData {
   requestedVersionMissing: string | null;
   bundle: {
     manifest: Record<string, unknown> | null;
+    /** What this version asks for that the installed one doesn't. */
+    addedPermissions?: string[];
     source: { name: string; content: string; truncated: boolean } | null;
     size: number;
     error: string | null;
@@ -129,13 +142,15 @@ const tdClass = 'px-4 py-2 align-top';
 const smallButtonClass = 'h-8 gap-1 text-xs';
 
 export function MarketplaceDetailPage({ slug }: { slug: string }) {
+  const { dialogProps: confirmProps, confirm } = useConfirmDialog();
+  const pageRef = useRef<HTMLDivElement>(null);
 
   const [data, setData] = useState<PreviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [uninstalling, setUninstalling] = useState(false);
-  const [message, setMessage] = useFlash();
+  const setMessage = useAdminFeedback();
   const [showSource, setShowSource] = useState(false);
   const [showManifest, setShowManifest] = useState(false);
   // The version being previewed, from the install link (?version=) or a row
@@ -146,7 +161,13 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
     setSelected(new URLSearchParams(window.location.search).get('version'));
   }, []);
 
+  // Only the preview of the version picked is shown, whichever answer comes
+  // first, also an uninstall's reload for a version picked before.
+  const beginPreview = useLatestRequest<string | null>(selected ?? null);
   const fetchPreview = useCallback(async (version: string | null) => {
+    const current = beginPreview(version);
+    // Asked from a screen that is gone (an action's follow-up): nothing to show.
+    if (!current()) return;
     setLoading(true);
     setError(null);
     try {
@@ -154,16 +175,17 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
       const res = await apiFetch(`/api/admin/marketplace/${encodeURIComponent(slug)}${query}`);
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        setError(body.error || 'Failed to load preview');
+        if (current()) setError(body.error || 'Failed to load preview');
         return;
       }
-      setData(await res.json());
+      const preview = await res.json();
+      if (current()) setData(preview);
     } catch {
-      setError('Failed to connect to extension directory');
+      if (current()) setError('Failed to connect to extension directory');
     } finally {
-      setLoading(false);
+      if (current()) setLoading(false);
     }
-  }, [slug]);
+  }, [slug, beginPreview]);
 
   useEffect(() => {
     if (selected === undefined) return;
@@ -177,6 +199,9 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
     window.history.replaceState(null, '', url.toString());
     setSelected(version);
     setMessage(null);
+    // What a pick changes is at the top: the notices and the install button.
+    // From a row of the versions table it would all happen out of sight.
+    pageRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
   }
 
   async function handleInstall(version: string) {
@@ -184,7 +209,17 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
     const isUpdate = data.installed;
     setBusy(`install:${version}`);
     setMessage(null);
-    const result = await installVersion({ slug: data.extension.slug, version, type: data.extension.type });
+    // A first install from here was shown the bundle's own permission list and
+    // frame origins, so that much is not asked about again. An update still
+    // asks what it adds.
+    const manifest = data.bundle.manifest;
+    const shown = !isUpdate && manifest && data.preview?.version === version
+      ? {
+          permissions: declaredPermissions(manifest),
+          frameOrigins: Array.isArray(manifest.frameOrigins) ? manifest.frameOrigins.filter((o): o is string => typeof o === 'string') : [],
+        }
+      : undefined;
+    const result = await installVersion({ slug: data.extension.slug, version, type: data.extension.type }, confirm, { shown });
     setBusy(null);
     if (!result.ok) {
       setMessage({ type: 'error', text: result.error });
@@ -192,35 +227,36 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
     }
     const warnings = result.warnings.length ? ` (${result.warnings.length} warning${result.warnings.length === 1 ? '' : 's'})` : '';
     const signed = result.signature === 'verified' ? ', signed by the directory' : '';
+    const outcome: TurnOnOutcome = !isUpdate && data.extension.type === 'plugin' ? await offerToTurnOnPlugins(confirm) : 'already-on';
     setMessage({
       type: 'success',
       text: isUpdate
         ? `"${data.extension.name}" is now v${version}${signed}${warnings}`
-        : `"${data.extension.name}" installed (v${version})${signed}${warnings}`,
+        : `"${data.extension.name}" installed (v${version})${signed}${warnings}.${turnOnNote(outcome)}`,
     });
     fetchPreview(selected ?? null);
   }
 
   async function handleRollback(version: string) {
     if (!data) return;
-    if (!confirm(`Put v${version} of "${data.extension.name}" back in place of v${data.installedVersion}? The copy kept on this server is used; the directory is not asked.`)) return;
+    const withdrawn = data.history.find((h) => h.version === version)?.withdrawn;
+    const ok = await confirm({
+      title: `Roll back to v${version}?`,
+      message: `"${data.extension.name}" v${version} replaces v${data.installedVersion}. The copy kept on this server is used; the directory is not asked.${withdrawnNote(version, withdrawn)}`,
+      confirmText: 'Roll back',
+      cancelText: 'Cancel',
+    });
+    if (!ok) return;
     setBusy(`rollback:${version}`);
     setMessage(null);
     try {
-      const res = await apiFetch(`/api/admin/extensions/${data.extension.type}/${encodeURIComponent(data.extension.slug)}/rollback`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ version }),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (res.ok) {
+      const result = await rollbackVersion({ kind: data.extension.type, id: data.extension.slug, name: data.extension.name, version }, confirm);
+      if (result.ok) {
         setMessage({ type: 'success', text: `"${data.extension.name}" rolled back to v${version}` });
         fetchPreview(selected ?? null);
       } else {
-        setMessage({ type: 'error', text: body.error || 'Rollback failed' });
+        setMessage({ type: 'error', text: result.error });
       }
-    } catch {
-      setMessage({ type: 'error', text: 'Rollback failed - network error' });
     } finally {
       setBusy(null);
     }
@@ -228,7 +264,14 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
 
   async function handleUninstall() {
     if (!data) return;
-    if (!confirm(`Remove "${data.extension.name}"? Its kept versions are removed too; this cannot be undone.`)) return;
+    const ok = await confirm({
+      title: `Remove "${data.extension.name}"?`,
+      message: 'The versions kept on this server are removed too. This cannot be undone.',
+      confirmText: 'Remove',
+      cancelText: 'Cancel',
+      variant: 'destructive',
+    });
+    if (!ok) return;
 
     setUninstalling(true);
     setMessage(null);
@@ -282,8 +325,10 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
   const bundle = data.bundle;
   const preview = data.preview;
   const isPlugin = ext.type === 'plugin';
-  const manifestPerms = (bundle.manifest?.permissions as string[] | undefined) || preview && ext.versions.find((v) => v.version === preview.version)?.permissions || ext.permissions || [];
+  // Optional permissions are granted like the others, so they count here too.
+  const manifestPerms = bundle.manifest ? declaredPermissions(bundle.manifest) : (preview && ext.versions.find((v) => v.version === preview.version)?.permissions) || ext.permissions || [];
   const permissionText = new Map(ext.permissionDetails.map((p) => [p.id, p]));
+  const addedPermissions = new Set(bundle.addedPermissions ?? []);
   const frameOrigins = (bundle.manifest?.frameOrigins as string[] | undefined) || [];
   const settingsSchema = bundle.manifest?.settingsSchema as Record<string, { type: string; label: string; description?: string; default?: unknown }> | undefined;
 
@@ -293,6 +338,15 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
     ? compareVersions(preview.version, data.installedVersion)
     : 0;
   const installedRow = data.installedVersion ? ext.versions.find((v) => v.version === data.installedVersion) ?? null : null;
+  // The notes for the previewed version: everything an update to it brings,
+  // or everything going back to it undoes, or just its own.
+  const comparing = !!preview && data.installed && !!data.installedVersion && !previewIsInstalled;
+  const changeRows = !preview ? []
+    : comparing ? versionsBetween(ext.versions, data.installedVersion!, preview.version, data.channel)
+      : ext.versions.filter((v) => v.version === preview.version);
+  const changesTitle = !comparing ? `Changelog of v${preview?.version}`
+    : previewDirection > 0 ? `What's new since v${data.installedVersion}`
+      : `What going back to v${preview!.version} undoes`;
   const suspended = ext.status === 'suspended';
   const historyVersions = new Set(data.history.map((h) => h.version));
   const canInstallPreview = !!preview && !bundle.error && previewFits && !suspended && bundle.signature?.status !== 'invalid';
@@ -313,7 +367,7 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
   const updateAvailable = data.installed && !!ext.latest && !!data.installedVersion && compareVersions(ext.latest.version, data.installedVersion) > 0;
 
   return (
-    <div>
+    <div ref={pageRef}>
       <AdminPageHeader
         back={BACK}
         leading={(
@@ -345,11 +399,11 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
         )}
         description={(
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <Badge tone={isPlugin ? 'info' : 'accent'}>{isPlugin ? (ext.pluginType || 'plugin') : 'theme'}</Badge>
+            <Badge tone={isPlugin ? 'info' : 'accent'}>{isPlugin ? pluginTypeLabel(ext.pluginType) : 'Theme'}</Badge>
             {ext.author && (
               <span className="inline-flex items-center gap-1">
                 by {ext.author.displayName}
-                {ext.author.verified && <ShieldCheck className="h-3.5 w-3.5" aria-label="verified author" />}
+                {ext.author.verified && <RosetteDiscountCheck className="h-3.5 w-3.5" aria-label="verified author" />}
               </span>
             )}
             {ext.license && <span>{ext.license}</span>}
@@ -413,7 +467,7 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
         </div>
       )}
 
-      <Flash message={message} onDismiss={() => setMessage(null)} />
+      <ConfirmDialog {...confirmProps} />
 
       <div className="mb-6 space-y-3 empty:hidden">
         {data.requestedVersionMissing && (
@@ -490,7 +544,7 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
               {bundle.size > 0 && <span>Bundle: {fmtSize(bundle.size)}</span>}
               {bundle.signature?.status === 'verified' && (
                 <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400" title={`Signed by the directory, key ${bundle.signature.keyId}`}>
-                  <ShieldCheck className="h-3 w-3" /> Signed by the directory
+                  <RosetteDiscountCheck className="h-3 w-3" /> Signed by the directory
                 </span>
               )}
               {bundle.signature?.status === 'unsigned' && (
@@ -513,13 +567,26 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
           </div>
         </SettingsSection>
 
+        {ext.screenshots.length > 0 && (
+          <SettingsSection id="screenshots" title="Screenshots">
+            <ScreenshotGallery images={ext.screenshots} name={ext.name} />
+          </SettingsSection>
+        )}
+
+        {changeRows.some((r) => r.changelog) && (
+          <SettingsSection id="changes" title={changesTitle}>
+            <ChangelogEntries entries={changeRows.map((r) => ({ version: r.version, publishedAt: r.publishedAt, changelog: r.changelog, notes: r.notes ?? undefined }))} />
+          </SettingsSection>
+        )}
+
         <SettingsSection
           id="versions"
           title="Versions"
           description="Every published version. Versions this server still has a copy of can be put back without the directory."
         >
-          <div className="overflow-x-auto rounded-lg border border-border">
-            <table className="w-full text-sm">
+          {/* relative: the header's sr-only text is absolute, and only a positioned scroller clips it. Left free, it widens a phone's layout viewport and every dialog goes with it. */}
+          <div className="relative overflow-x-auto rounded-lg border border-border">
+            <table className="w-full min-w-[40rem] text-sm">
               <thead>
                 <tr className="border-b border-border">
                   <th className={thClass}>Version</th>
@@ -543,9 +610,15 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
                         <div className="flex flex-wrap items-center gap-1.5">
                           <code className="font-mono text-xs text-foreground">v{v.version}</code>
                           {v.channel === 'beta' && <Badge tone="info">beta</Badge>}
-                          {v.signed && <ShieldCheck className="h-3 w-3 text-muted-foreground" aria-label="signed" />}
+                          {v.signed && <RosetteDiscountCheck className="h-3 w-3 text-muted-foreground" aria-label="signed" />}
+                          <ChangelogBadges flags={v.notes ?? undefined} />
                         </div>
-                        {v.changelog && <p className="mt-0.5 line-clamp-2 max-w-xs whitespace-pre-wrap text-xs text-muted-foreground">{v.changelog}</p>}
+                        {v.changelog && (
+                          <details className="mt-1 max-w-md">
+                            <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">Changelog</summary>
+                            <ChangelogNotes markdown={v.changelog} className="mt-1.5" />
+                          </details>
+                        )}
                       </td>
                       <td className={cn(tdClass, 'whitespace-nowrap text-xs text-muted-foreground')}>{fmtDate(v.publishedAt)}</td>
                       <td className={cn(tdClass, 'whitespace-nowrap text-xs text-muted-foreground')}>
@@ -555,7 +628,7 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
                       <td className={cn(tdClass, 'text-xs')}>
                         <div className="flex flex-col items-start gap-1">
                           {isInstalled && <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400"><Check className="h-3 w-3" /> Installed</span>}
-                          {v.yanked && <span className="inline-flex items-center gap-1 text-amber-800 dark:text-amber-300" title={v.yanked.reason ?? undefined}><AlertTriangle className="h-3 w-3" /> Withdrawn</span>}
+                          {v.yanked && <span className="inline-flex items-center gap-1 text-amber-800 dark:text-amber-300" title={v.yanked.reason ?? undefined}><Ban className="h-3 w-3" /> Withdrawn</span>}
                           {!runs && <span className="text-muted-foreground">Not for v{CURRENT_APP_VERSION}</span>}
                           {kept && !isInstalled && <span className="inline-flex items-center gap-1 text-muted-foreground"><RotateCcw className="h-3 w-3" /> Kept here</span>}
                         </div>
@@ -623,22 +696,6 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
           </div>
         </SettingsSection>
 
-        {ext.screenshots.length > 0 && (
-          <SettingsSection id="screenshots" title="Screenshots">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {ext.screenshots.map((s, i) => (
-                <img
-                  key={i}
-                  src={s.url}
-                  alt={s.altText || `Screenshot ${i + 1}`}
-                  className="w-full rounded-md border border-border bg-muted"
-                  loading="lazy"
-                />
-              ))}
-            </div>
-          </SettingsSection>
-        )}
-
         {!isPlugin && ext.themePreviews.length > 0 && (
           <SettingsSection id="theme-preview" title="Theme preview">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -662,13 +719,13 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
             title="Permissions"
             description={manifestPerms.length === 0
               ? 'This plugin requests no permissions.'
-              : `What ${preview ? `v${preview.version}` : 'the plugin'} may do in each user's mailbox.`}
+              : `What ${ext.name}${preview ? ` ${preview.version}` : ''} may do in each user's mailbox.`}
           >
             {manifestPerms.length > 0 && (
               <ul className="space-y-1.5">
                 {manifestPerms.map(perm => {
                   const text = permissionText.get(perm);
-                  const risky = text?.highRisk || RISKY_PERMISSIONS.has(perm);
+                  const risky = text?.highRisk || RISKY_PERMISSIONS.has(perm) || HIGH_RISK_PERMISSIONS.has(perm);
                   return (
                     <li
                       key={perm}
@@ -679,11 +736,12 @@ export function MarketplaceDetailPage({ slug }: { slug: string }) {
                           : 'bg-muted/50 text-foreground',
                       )}
                     >
-                      {risky ? <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-50" />}
+                      {risky ? <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-50" />}
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           {text && <span className="font-medium">{text.title}</span>}
                           <code className="font-mono text-xs opacity-80">{perm}</code>
+                          {addedPermissions.has(perm) && <Badge tone="warning">New in this version</Badge>}
                         </div>
                         {text?.body && <p className="mt-0.5 text-xs opacity-90">{text.body}</p>}
                       </div>
@@ -789,7 +847,7 @@ const NOTICE_TONES = {
 } as const;
 
 function Notice({ tone, title, children }: { tone: 'info' | 'warning' | 'danger'; title: string; children?: React.ReactNode }) {
-  const Icon = tone === 'danger' ? ShieldAlert : tone === 'warning' ? AlertTriangle : Info;
+  const Icon = tone === 'danger' ? AlertTriangle : tone === 'warning' ? AlertTriangle : Info;
   return (
     <div className={cn('flex items-start gap-2.5 rounded-md border px-3 py-2.5 text-sm', NOTICE_TONES[tone])}>
       <Icon className="mt-0.5 h-4 w-4 shrink-0" />

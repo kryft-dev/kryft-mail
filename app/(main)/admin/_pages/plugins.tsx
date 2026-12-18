@@ -1,9 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Upload, Loader2, Puzzle, Lock, Store, Power, PowerOff, ShieldAlert } from '@/components/icons';
-import type { SettingsPolicy } from '@/lib/admin/types';
-import { DEFAULT_POLICY } from '@/lib/admin/types';
+import { Upload, Loader2, Puzzle, Lock, Store, Power, AlertTriangle } from '@/components/icons';
+import { usePolicyDraft } from './use-policy-draft';
+import { useInstalledExtensions } from './use-installed-extensions';
 import { apiFetch } from '@/lib/browser-navigation';
 import { adminPath } from '@/lib/admin/admin-nav';
 import { HIGH_RISK_PERMISSIONS } from '@/lib/plugin-sandbox/permission-text';
@@ -16,79 +16,71 @@ import { AdminList, AdminListRow } from '@/components/admin/list';
 import { AdminSaveBar } from '@/components/admin/save-bar';
 import { Badge } from '@/components/admin/badge';
 import { EmptyState } from '@/components/admin/empty-state';
-import { Flash, useFlash } from '@/components/admin/flash-message';
+import { useAdminFeedback } from '@/components/admin/feedback';
 import { ExtensionIcon } from '@/components/admin/extension-icon';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { useConfirmDialog } from '@/hooks/use-confirm-dialog';
 import { PluginApprovalsPanel } from './plugin-approvals-panel';
+import { offerToTurnOnPlugins, turnOnNote } from './turn-on-plugins';
+import { pluginTypeLabel } from './plugin-type-label';
 import { useExtensionIcons } from './use-extension-icons';
-import type { ExtensionEntry } from './extension-detail';
+import { useAdminNavText } from '@/components/admin/admin-nav-text';
+import { PluginSigningNotices, usePluginSigningStatus } from './plugin-signing-notices';
 
 export function PluginsPage() {
-  const [plugins, setPlugins] = useState<ExtensionEntry[]>([]);
-  const [loading, setLoading] = useState(true);
+  const nav = useAdminNavText();
+  const {
+    entries: plugins,
+    loading,
+    loadFailed,
+    reload: fetchPlugins,
+    isOn,
+    switched,
+    enabledCount,
+    saveSwitches,
+    switchOne,
+    switchAll,
+    discardSwitches,
+  } = useInstalledExtensions('plugins', { loadError: 'Could not load the plugins', changeError: 'Could not change the plugin' });
+  const { policy, setPolicy, savedPolicy, setSavedPolicy, loadPolicy, savePolicy } = usePolicyDraft();
   const [uploading, setUploading] = useState(false);
-  const [bulkBusy, setBulkBusy] = useState(false);
-  const [message, setMessage] = useFlash();
+  const setMessage = useAdminFeedback();
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [policy, setPolicy] = useState<SettingsPolicy>({ ...DEFAULT_POLICY });
-  const [savedPolicy, setSavedPolicy] = useState<SettingsPolicy>({ ...DEFAULT_POLICY });
   const [savingPolicy, setSavingPolicy] = useState(false);
   const iconFor = useExtensionIcons();
+  const { dialogProps: confirmProps, confirm } = useConfirmDialog();
+  const { status: signingStatus, reload: reloadSigning } = usePluginSigningStatus();
 
-  const fetchPlugins = useCallback(async () => {
-    try {
-      const res = await apiFetch('/api/admin/plugins');
-      if (res.ok) setPlugins(await res.json());
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const fetchPolicy = useCallback(async () => {
-    try {
-      const res = await apiFetch('/api/admin/policy');
-      if (res.ok) {
-        const data = await res.json();
-        setPolicy(data);
-        setSavedPolicy(data);
-      }
-    } catch { /* the defaults stay */ }
-  }, []);
+  // A policy that can't be loaded leaves the defaults.
+  const fetchPolicy = useCallback(() => loadPolicy().catch(() => {}), [loadPolicy]);
 
   useEffect(() => { fetchPlugins(); fetchPolicy(); }, [fetchPlugins, fetchPolicy]);
 
   const features = policy.features;
-  const pluginsEnabled = features.pluginsEnabled ?? true;
-  const pluginsUploadEnabled = features.pluginsUploadEnabled ?? true;
+  const pluginsEnabled = features.pluginsEnabled ?? false;
+  const pluginsUploadEnabled = features.pluginsUploadEnabled ?? false;
   const requirePluginApproval = features.requirePluginApproval ?? true;
   const policyDirty = JSON.stringify(policy.features) !== JSON.stringify(savedPolicy.features);
-  useAdminUnsavedChanges('plugins', policyDirty);
+  const dirty = policyDirty || switched.length > 0;
+  useAdminUnsavedChanges('plugins', dirty);
 
   function setFeature(key: 'pluginsEnabled' | 'pluginsUploadEnabled' | 'requirePluginApproval', value: boolean) {
     setPolicy((prev) => ({ ...prev, features: { ...prev.features, [key]: value } }));
     setMessage(null);
   }
 
-  async function savePolicy() {
+  async function save() {
     setSavingPolicy(true);
     setMessage(null);
-    try {
-      const res = await apiFetch('/api/admin/policy', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(policy),
-      });
-      if (res.ok) {
-        setSavedPolicy(policy);
-        setMessage({ type: 'success', text: 'Plugin policy saved. Users see the change on their next login.' });
-      } else {
-        const data = await res.json().catch(() => ({}));
-        setMessage({ type: 'error', text: data.error || 'Could not save the plugin policy' });
-      }
-    } catch {
-      setMessage({ type: 'error', text: 'Could not save the plugin policy' });
-    } finally {
-      setSavingPolicy(false);
+    const errors = await saveSwitches();
+    if (policyDirty) {
+      const error = await savePolicy('Could not save the plugin policy');
+      if (error) errors.push(error);
     }
+    setSavingPolicy(false);
+    setMessage(errors.length > 0
+      ? { type: 'error', text: `Couldn't save everything. ${errors.join('; ')}` }
+      : { type: 'success', text: 'Plugins saved. Users get the change when they next open or reload Bulwark.' });
   }
 
   async function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -103,7 +95,14 @@ export function PluginsPage() {
       const data = await res.json();
       if (res.ok) {
         const warnings = data.warnings?.length ? ` (${data.warnings.length} warning${data.warnings.length === 1 ? '' : 's'})` : '';
-        setMessage({ type: 'success', text: `"${data.plugin.name}" installed${warnings}` });
+        // Only asks when plugins are off as saved, not about an unsaved switch below.
+        const outcome = savedPolicy.features.pluginsEnabled ? 'already-on' : await offerToTurnOnPlugins(confirm);
+        if (outcome === 'turned-on') {
+          setPolicy((prev) => ({ ...prev, features: { ...prev.features, pluginsEnabled: true } }));
+          setSavedPolicy((prev) => ({ ...prev, features: { ...prev.features, pluginsEnabled: true } }));
+          void fetchPolicy();
+        }
+        setMessage({ type: 'success', text: `"${data.plugin.name}" installed${warnings}.${turnOnNote(outcome)}` });
         await fetchPlugins();
       } else {
         setMessage({ type: 'error', text: data.error || 'Upload failed' });
@@ -115,39 +114,6 @@ export function PluginsPage() {
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   }
-
-  async function setEnabled(id: string, enabled: boolean): Promise<boolean> {
-    const res = await apiFetch('/api/admin/plugins', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, enabled }),
-    });
-    if (res.ok) {
-      setPlugins((prev) => prev.map((p) => (p.id === id ? { ...p, enabled } : p)));
-      return true;
-    }
-    const data = await res.json().catch(() => ({}));
-    setMessage({ type: 'error', text: data.error || 'Could not change the plugin' });
-    return false;
-  }
-
-  async function setAll(enabled: boolean) {
-    const targets = plugins.filter((p) => p.enabled !== enabled);
-    if (targets.length === 0) return;
-    setBulkBusy(true);
-    setMessage(null);
-    let failed = 0;
-    for (const p of targets) {
-      if (!(await setEnabled(p.id, enabled))) failed++;
-    }
-    await fetchPlugins();
-    setBulkBusy(false);
-    setMessage(failed === 0
-      ? { type: 'success', text: `${targets.length} plugin${targets.length === 1 ? '' : 's'} ${enabled ? 'enabled' : 'disabled'}` }
-      : { type: 'error', text: `${failed} plugin${failed === 1 ? '' : 's'} could not be ${enabled ? 'enabled' : 'disabled'}` });
-  }
-
-  const enabledCount = plugins.filter((p) => p.enabled).length;
 
   return (
     <div>
@@ -176,15 +142,40 @@ export function PluginsPage() {
         )}
       />
 
-      <Flash message={message} onDismiss={() => setMessage(null)} />
+
+      <ConfirmDialog {...confirmProps} />
 
       <div className="space-y-10">
+        <SettingsSection id="policy" title={nav.section('plugins', 'policy')} description="Whether plugins run for users at all, and what users may install themselves.">
+          {/* A line, not a box with a second Turn on button: the switch right under it does that. */}
+          {!pluginsEnabled && (
+            <p role="status" data-testid="plugins-off-banner" className="flex items-start gap-2 text-sm text-amber-700 dark:text-amber-400">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              Plugins are off for users. Nothing on this page runs for anyone until you turn them on.
+            </p>
+          )}
+          <PluginSigningNotices status={signingStatus} reload={reloadSigning} ask={confirm} setMessage={setMessage} />
+          <SettingItem label="Plugins" description="Load and run plugins for users at all. Off hides the plugin system everywhere.">
+            <ToggleSwitch checked={pluginsEnabled} onChange={(v) => setFeature('pluginsEnabled', v)} />
+          </SettingItem>
+          <SettingItem nested label="Users may upload plugins" description="Let users install plugin ZIPs for their own account from their settings.">
+            <ToggleSwitch checked={pluginsEnabled && pluginsUploadEnabled} disabled={!pluginsEnabled} onChange={(v) => setFeature('pluginsUploadEnabled', v)} />
+          </SettingItem>
+          <SettingItem
+            nested
+            label="Require approval"
+            description="A plugin a user uploads stays off until an admin has approved that exact package here."
+          >
+            <ToggleSwitch checked={pluginsEnabled && pluginsUploadEnabled && requirePluginApproval} disabled={!pluginsEnabled || !pluginsUploadEnabled} onChange={(v) => setFeature('requirePluginApproval', v)} />
+          </SettingItem>
+        </SettingsSection>
+
         <PluginApprovalsPanel />
 
         <SettingsSection
           id="installed"
-          title="Installed plugins"
-          description={loading || plugins.length === 0 ? undefined : `${enabledCount} of ${plugins.length} enabled. The switch turns a plugin on or off for everyone.`}
+          title={nav.section('plugins', 'installed')}
+          description={loading || plugins.length === 0 ? undefined : `${enabledCount} of ${plugins.length} on. The switch turns a plugin on or off for everyone; open one to choose whether users can turn it off.`}
         >
           {loading ? (
             <div className="flex items-center justify-center py-10 text-sm text-muted-foreground">
@@ -193,19 +184,19 @@ export function PluginsPage() {
           ) : plugins.length === 0 ? (
             <EmptyState
               icon={Puzzle}
-              title="No plugins installed"
-              hint="Install one from the marketplace or upload a plugin ZIP."
+              title={loadFailed ? 'Could not load the plugins' : 'No plugins installed'}
+              hint={loadFailed ? undefined : 'Install one from the marketplace or upload a plugin ZIP.'}
               action={<AdminButtonLink href={adminPath('marketplace')}><Store className="h-4 w-4" /> Browse the marketplace</AdminButtonLink>}
             />
           ) : (
             <>
               {plugins.length > 1 && (
                 <div className="flex items-center justify-end gap-1">
-                  <Button variant="ghost" size="sm" className="h-8 gap-1.5 text-xs" disabled={bulkBusy || enabledCount === plugins.length} onClick={() => setAll(true)}>
+                  <Button variant="ghost" size="xs" className="gap-1.5 text-xs" disabled={savingPolicy || enabledCount === plugins.length} onClick={() => switchAll(true)}>
                     <Power className="h-3.5 w-3.5" /> Enable all
                   </Button>
-                  <Button variant="ghost" size="sm" className="h-8 gap-1.5 text-xs" disabled={bulkBusy || enabledCount === 0} onClick={() => setAll(false)}>
-                    <PowerOff className="h-3.5 w-3.5" /> Disable all
+                  <Button variant="ghost" size="xs" className="gap-1.5 text-xs" disabled={savingPolicy || enabledCount === 0} onClick={() => switchAll(false)}>
+                    <Power className="h-3.5 w-3.5" /> Disable all
                   </Button>
                 </div>
               )}
@@ -224,10 +215,11 @@ export function PluginsPage() {
                         <>
                           <span className="text-xs text-muted-foreground">v{plugin.version}</span>
                           {!plugin.enabled && <Badge>Off</Badge>}
-                          {plugin.forceEnabled && <Badge tone="warning" icon={<Lock className="h-3 w-3" />}>Forced on</Badge>}
+                          {plugin.forceEnabled && <Badge tone="warning" icon={<Lock className="h-3 w-3" />}>Always on</Badge>}
+                          {plugin.enabled && !plugin.forceEnabled && plugin.defaultOff && <Badge>Users turn it on</Badge>}
                           {plugin.dev && <Badge tone="info" title="Loaded from the dev plugins directory">Dev</Badge>}
                           {risky.length > 0 && (
-                            <Badge tone="warning" icon={<ShieldAlert className="h-3 w-3" />} title={risky.join(', ')}>
+                            <Badge tone="warning" icon={<AlertTriangle className="h-3 w-3" />} title={risky.join(', ')} className="whitespace-normal">
                               {risky.length} high-risk permission{risky.length === 1 ? '' : 's'}
                             </Badge>
                           )}
@@ -237,15 +229,16 @@ export function PluginsPage() {
                       meta={(
                         <>
                           by {plugin.author || 'unknown'}
-                          {plugin.type && <> &middot; {plugin.type}</>}
+                          {plugin.type && <> &middot; {pluginTypeLabel(plugin.type)}</>}
                           {perms.length > 0 && <> &middot; {perms.length} permission{perms.length === 1 ? '' : 's'}</>}
                           {plugin.source?.kind === 'marketplace' && <> &middot; Marketplace</>}
                         </>
                       )}
                       control={(
                         <ToggleSwitch
-                          checked={plugin.enabled}
-                          onChange={(checked) => { setMessage(null); void setEnabled(plugin.id, checked); }}
+                          checked={isOn(plugin)}
+                          disabled={savingPolicy}
+                          onChange={(checked) => switchOne(plugin.id, checked)}
                           ariaLabel={`${plugin.name} enabled`}
                         />
                       )}
@@ -256,30 +249,15 @@ export function PluginsPage() {
             </>
           )}
         </SettingsSection>
-
-        <SettingsSection id="policy" title="Plugin policy" description="What users may do with plugins on their own.">
-          <SettingItem label="Plugins" description="Load and run plugins for users at all. Off hides the plugin system everywhere.">
-            <ToggleSwitch checked={pluginsEnabled} onChange={(v) => setFeature('pluginsEnabled', v)} />
-          </SettingItem>
-          <SettingItem label="Users may upload plugins" description="Let users install plugin ZIPs for their own account from their settings.">
-            <ToggleSwitch checked={pluginsUploadEnabled} disabled={!pluginsEnabled} onChange={(v) => setFeature('pluginsUploadEnabled', v)} />
-          </SettingItem>
-          <SettingItem
-            label="Require approval"
-            description="A plugin a user uploads stays off until an admin has approved that exact package here."
-          >
-            <ToggleSwitch checked={requirePluginApproval} disabled={!pluginsEnabled || !pluginsUploadEnabled} onChange={(v) => setFeature('requirePluginApproval', v)} />
-          </SettingItem>
-        </SettingsSection>
       </div>
 
       <AdminSaveBar
-        dirty={policyDirty}
+        dirty={dirty}
         saving={savingPolicy}
-        onSave={savePolicy}
-        onDiscard={() => setPolicy(savedPolicy)}
-        saveLabel="Save policy"
-        note="Users see the change on their next login"
+        onSave={() => void save()}
+        onDiscard={() => { setPolicy(savedPolicy); discardSwitches(); }}
+        saveLabel="Save"
+        note="Users get the change when they next open or reload Bulwark"
       />
     </div>
   );

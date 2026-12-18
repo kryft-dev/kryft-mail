@@ -1,39 +1,54 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { MoveButtons } from "@/components/ui/move-buttons";
+import { moveItem, useListReorder } from "@/hooks/use-list-reorder";
+import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
-import { SettingsSection, ToggleSwitch } from "./settings-section";
+import { SettingsSection, ToggleSwitch, useAdvancedVisibility } from "./settings-section";
+import { SettingsLinkRow, goToSettings } from "./privacy-settings";
 import { Button } from "@/components/ui/button";
-import { FilterRuleModal } from "@/components/filters/filter-rule-modal";
+import { Dialog } from "@/components/ui/dialog";
+import { TermInfo } from "@/components/ui/term";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { useConfirmDialog } from "@/hooks/use-confirm-dialog";
+import { useKeywordFormat } from "@/hooks/use-keyword-format";
+import { RuleEditor, isAutomaticRuleName } from "@/components/filters/rule-editor";
+import { previewRule } from "@/lib/filters/rule-preview";
 import { SieveEditorModal } from "@/components/filters/sieve-editor-modal";
 import { useFilterStore } from "@/stores/filter-store";
 import { useAuthStore } from "@/stores/auth-store";
 import { useEmailStore } from "@/stores/email-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { toast } from "@/stores/toast-store";
-import type { FilterRule } from "@/lib/jmap/sieve-types";
+import type { FilterAction, FilterCondition, FilterRule } from "@/lib/jmap/sieve-types";
 import type { Mailbox } from "@/lib/jmap/types";
 import { forwardsAround, inRunOrder, worstCaseForwards } from "@/lib/filters/forward-limit";
 import { isPeriodBoundary, periodStatus, supportsPeriods } from "@/lib/sieve/period";
-import { formatDateTime } from "@/lib/utils";
+import { supportsRegex } from "@/lib/sieve/regex";
+import { isManagedScriptName } from "@/lib/sieve/generator";
+import { cn } from "@/lib/cn";
+import { formatDateTime } from "@/lib/date-format";
 import { useVacationStore } from "@/stores/vacation-store";
 import { useManagedAccountStore } from "@/stores/managed-account-store";
-import {
-  Plus,
-  GripVertical,
-  X,
-  Code,
-  AlertTriangle,
-  Loader2,
-  Filter,
-  RotateCcw,
-  PalmtreeIcon,
-  Lock,
-} from "@/components/icons";
+import { runRuleOnScope, type ApplyScope } from "@/lib/filters/rule-scope";
+import { resolveMailboxRuleTarget } from "@/lib/filters/quick-rule-target";
+import { localizeMailboxName } from "@/lib/mailbox-label";
+import { Plus, GripVertical, Loader2, ArrowRight } from "@/components/icons";
 
 function isReadonlyRule(r: FilterRule): boolean {
   return r.origin === "external" || r.origin === "opaque";
 }
+
+/** The app a rule was made in (lib/sieve/parser.ts names the ones it knows), or null. */
+function originApp(r: FilterRule): string | null {
+  return r.originLabel && r.originLabel !== "External" ? r.originLabel : null;
+}
+
+/** How many values of one condition the sentence names before "and 2 more". */
+const VALUES_SHOWN = 3;
+
+/** Comparisons that read without their word: "From acme.com", not "From contains acme.com". */
+const PLAIN_COMPARATORS = new Set(["contains", "is", "address_is", "domain_is"]);
 
 /**
  * The rule's period ("5 Oct 2026, 08:00 – …") and, for a rule that is on,
@@ -55,159 +70,115 @@ function usePeriodLabel(rule: FilterRule): { range: string; status: string | nul
   };
 }
 
-export function RuleSummary({ rule }: { rule: FilterRule }) {
+/**
+ * A rule as one line a person can read: which mail, an arrow, what happens
+ * to it ("From lufthansa.com or bahn.de → Move to folder Travel"). Values
+ * go without quotes, the folder and tag in bold, a long list of values as
+ * "and 2 more".
+ */
+export function RuleSummary({ rule, primary = false }: { rule: FilterRule; primary?: boolean }) {
   const t = useTranslations("settings.filters");
+  const tEditor = useTranslations("settings.filters.editor");
+  const { tagName } = useKeywordFormat();
   const period = usePeriodLabel(rule);
 
-  const conditions = rule.conditions.slice(0, 2).map((c) => {
-    const field = t(`condition_fields.${c.field}`);
-    // "All messages" says it all: no comparator, no value.
-    if (c.field === "all") return field;
-    const comparator = t(`comparators.${c.comparator}`);
-    // has_any is a no-value test ("attachment is present"); appending
-    // `""` would look broken in the summary line.
-    if (c.field === "attachment" && c.comparator === "has_any") {
-      return `${field} ${comparator}`;
+  const values = (value: string | string[]) => {
+    const list = (Array.isArray(value) ? value : [value]).filter((v) => v !== "");
+    if (list.length <= 1) return list[0] ?? "";
+    if (list.length > VALUES_SHOWN) {
+      return `${list.slice(0, VALUES_SHOWN).join(", ")} ${t("and_more", { count: list.length - VALUES_SHOWN })}`;
     }
-    // Multi-value conditions render as "a" / "b" / "c" with the locale's
-    // OR-glue between items so the line still reads as natural language.
-    const valueStr = Array.isArray(c.value)
-      ? c.value.map((v) => `"${v}"`).join(` ${t("or")} `)
-      : `"${c.value}"`;
-    return `${field} ${comparator} ${valueStr}`;
-  });
+    return `${list.slice(0, -1).join(", ")} ${t("or")} ${list[list.length - 1]}`;
+  };
 
-  const joiner = rule.matchType === "all" ? t("and") : t("or");
+  const condition = (c: FilterCondition) => {
+    if (c.field === "all") return t("condition_fields.all");
+    if (c.field === "attachment") {
+      return c.comparator === "has_any" ? tEditor("has_attachment") : `${tEditor("attachment_type")} ${values(c.value)}`;
+    }
+    const field = c.field === "header" ? (c.headerName || t("condition_fields.header")) : t(`condition_fields.${c.field}`);
+    // A locale may leave a comparison without words of its own (Mongolian "starts with").
+    const comparison = PLAIN_COMPARATORS.has(c.comparator) ? "" : t(`comparators.${c.comparator}`);
+    return [field, comparison, values(c.value)].filter(Boolean).join(" ");
+  };
 
-  const extra = rule.conditions.length > 2
-    ? ` (+${rule.conditions.length - 2})`
-    : "";
+  const action = (a: FilterAction): ReactNode => {
+    const label = t(`action_types.${a.type}`);
+    if ((a.type === "move" || a.type === "copy") && a.value) {
+      return <>{label} <strong className="font-medium text-foreground">{a.value.split("/").pop()}</strong></>;
+    }
+    if (a.type === "add_label" && a.value) {
+      return <>{label} <strong className="font-medium text-foreground">{tagName(a.value)}</strong></>;
+    }
+    if (a.type === "forward" && a.value) return `${label} ${a.value}`;
+    return label;
+  };
 
-  const actions = rule.actions.slice(0, 2).map((a) => {
-    const action = t(`action_types.${a.type}`);
-    return a.value ? `${action} "${a.value}"` : action;
-  });
+  const joiner = ` ${rule.matchType === "all" ? t("and") : t("or")} `;
+  // Several forwards are one action with several addresses.
+  const shownActions = rule.actions.filter((a, i) => a.type !== "forward" || rule.actions.findIndex((b) => b.type === "forward") === i);
+  const forwards = rule.actions.filter((a) => a.type === "forward").map((a) => a.value ?? "");
 
   return (
-    <div className="text-xs text-muted-foreground break-words">
-      <span className="inline">
-        {conditions.map((cond, i) => (
-          <span key={i}>
-            {i > 0 && <span className="italic opacity-70"> {joiner} </span>}
-            {cond}
-          </span>
-        ))}
-        {extra}
-      </span>
-      <span className="mx-1 opacity-50">→</span>
-      <span className="inline">
-        {actions.map((act, i) => (
-          <span key={i}>
-            {i > 0 && ", "}
-            {act}
-          </span>
-        ))}
-      </span>
-      {period && <span className="ms-1">· {period.range}{period.status && ` (${period.status})`}</span>}
-    </div>
+    <p className={cn("text-sm break-words", primary ? "text-foreground" : "text-muted-foreground")} data-testid="rule-summary">
+      {rule.conditions.map(condition).join(joiner)}
+      {" "}<ArrowRight className="mx-0.5 inline w-3.5 h-3.5 rtl:-scale-x-100" aria-label={t("then")} />{" "}
+      {shownActions.map((a, i) => (
+        <span key={i}>
+          {i > 0 && ", "}
+          {a.type === "forward" ? `${t("action_types.forward")} ${values(forwards)}` : action(a)}
+        </span>
+      ))}
+      {period && <span className="ms-1">({period.range}{period.status && `, ${period.status}`})</span>}
+    </p>
   );
 }
 
-export function VisualRuleSummary({ rule }: { rule: FilterRule }) {
+/** A script the editor can't show as a rule, read-only, with the way to the raw editor. */
+function ScriptView({ title, note, script, onEdit, onClose }: {
+  title: string;
+  note?: string;
+  script: string;
+  onEdit?: () => void;
+  onClose: () => void;
+}) {
   const t = useTranslations("settings.filters");
-  const period = usePeriodLabel(rule);
-
-  const joiner = rule.matchType === "all" ? t("and") : t("or");
-  const matchLabel = rule.matchType === "all" ? t("match_all_conditions") : t("match_any_condition");
-
+  const tCommon = useTranslations("common");
   return (
-    <div className="mt-1.5 space-y-1 text-xs">
-      <div className="flex items-baseline gap-1.5 flex-wrap">
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-blue-500 dark:text-blue-400">
-          {t("if")}
-        </span>
-        {rule.conditions.map((c, i) => {
-          const field = t(`condition_fields.${c.field}`);
-          // "All messages" says it all: no comparator, no value.
-          const everyMessage = c.field === "all";
-          const comparator = everyMessage ? null : t(`comparators.${c.comparator}`);
-          return (
-            <span key={i} className="contents">
-              {i > 0 && (
-                <span className="text-[10px] text-muted-foreground/70 italic">{joiner}</span>
-              )}
-              <span className="inline-flex min-w-0 max-w-full items-baseline gap-1 px-1.5 py-px rounded-sm bg-muted/60 text-foreground">
-                <span className="shrink-0 font-medium text-blue-600 dark:text-blue-400">{field}</span>
-                {!everyMessage && <span className="shrink-0 text-muted-foreground">{comparator}</span>}
-                {!everyMessage && !(c.field === "attachment" && c.comparator === "has_any") && (
-                  // The values of one condition stay in its chip, where "or"
-                  // cannot be mistaken for the joiner between conditions. They
-                  // wrap between each other under the first value, the "or"
-                  // leading the next line; a single value too long for any
-                  // line breaks inside itself instead of leaving the card.
-                  <span className="flex min-w-0 flex-wrap items-baseline gap-x-1 text-foreground">
-                    {(Array.isArray(c.value) ? c.value : [c.value]).map((v, k) => (
-                      <span key={k} className="min-w-0 wrap-anywhere">
-                        {k > 0 && (
-                          <span className="text-muted-foreground/70 italic">{t("or")} </span>
-                        )}
-                        “{v}”
-                      </span>
-                    ))}
-                  </span>
-                )}
-              </span>
-            </span>
-          );
-        })}
-        <span className="text-[10px] text-muted-foreground/60 italic">({matchLabel})</span>
-      </div>
-
-      <div className="flex items-baseline gap-1.5 flex-wrap">
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-500 dark:text-emerald-400">
-          {t("then")}
-        </span>
-        {rule.actions.map((a, i) => {
-          const action = t(`action_types.${a.type}`);
-          return (
-            <span key={i} className="contents">
-              {i > 0 && (
-                <span className="text-muted-foreground/50">›</span>
-              )}
-              <span className="inline-flex min-w-0 max-w-full items-baseline gap-1 px-1.5 py-px rounded-sm bg-muted/60 text-foreground">
-                <span className="shrink-0 font-medium text-emerald-600 dark:text-emerald-400">{action}</span>
-                {a.value && <span className="min-w-0 wrap-anywhere text-muted-foreground">“{a.value}”</span>}
-              </span>
-            </span>
-          );
-        })}
-      </div>
-
-      {period && (
-        <div className="flex items-baseline gap-1.5 flex-wrap">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-violet-500 dark:text-violet-400">
-            {t("period_title")}
-          </span>
-          <span className="min-w-0 max-w-full px-1.5 py-px rounded-sm bg-muted/60 text-foreground wrap-anywhere">
-            {period.range}
-          </span>
-          {period.status && (
-            <span className="text-[10px] text-muted-foreground/60 italic">({period.status})</span>
-          )}
-        </div>
+    <Dialog
+      isOpen
+      onClose={onClose}
+      title={title}
+      description={note}
+      size="lg"
+      testId="filter-script-view"
+      footer={(
+        <>
+          {onEdit && <Button variant="outline" className="me-auto" onClick={onEdit}>{t("open_sieve_editor")}</Button>}
+          <Button onClick={onClose}>{tCommon("close")}</Button>
+        </>
       )}
-    </div>
+    >
+      <pre dir="ltr" className="text-xs font-mono whitespace-pre-wrap break-all text-foreground bg-muted rounded-md p-3 max-h-[50vh] overflow-y-auto">
+        {script.trim()}
+      </pre>
+    </Dialog>
   );
 }
 
 export function FilterSettings() {
   const t = useTranslations("settings.filters");
   const tNotifications = useTranslations("notifications");
+  // The raw script editor is for people who asked for the advanced settings;
+  // a search result shows it once. It follows the switch itself too, so it
+  // stays hidden outside a settings page.
+  const showAdvanced = useSettingsStore((s) => s.showAdvancedSettings);
+  const rawEditor = useAdvancedVisibility(true);
+  const showRawEditor = rawEditor.visible && (showAdvanced || rawEditor.revealed);
+  const tSidebar = useTranslations("sidebar");
   const { client } = useAuthStore();
   const storeMailboxes = useEmailStore((s) => s.mailboxes);
   const fetchMailboxes = useEmailStore((s) => s.fetchMailboxes);
-  const expandedFilterView = useSettingsStore((s) => s.expandedFilterView);
-  const updateSetting = useSettingsStore((s) => s.updateSetting);
 
   const {
     rules,
@@ -219,7 +190,9 @@ export function FilterSettings() {
     rawScript,
     vacationSettings,
     includeVacation,
+    vacationScriptName,
     vacationForward,
+    serverRules,
     sieveCapabilities,
     selectAccount,
     saveFilters,
@@ -282,16 +255,17 @@ export function FilterSettings() {
   const vacationStoreEnabled = useVacationStore((s) => s.isEnabled);
   // Vacation uses a separate per-(primary)-account mechanism (RFC 9661), so the
   // "vacation active" banner only applies when editing the personal account.
+  // An include of Stalwart 1.2's "managed" stays while the auto-reply is off
+  // (stores/filter-store.ts), so only the server says whether that one is on.
+  const includesAutoReply = includeVacation && !isManagedScriptName(vacationScriptName);
   const vacationEnabled =
-    isPrimaryAccount && (vacationStoreEnabled || vacationSettings?.isEnabled || includeVacation);
+    isPrimaryAccount && (vacationStoreEnabled || vacationSettings?.isEnabled || includesAutoReply);
 
   const [editingRule, setEditingRule] = useState<FilterRule | undefined>();
   const [showRuleModal, setShowRuleModal] = useState(false);
   const [showSieveEditor, setShowSieveEditor] = useState(false);
-  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
-  const [showResetConfirm, setShowResetConfirm] = useState(false);
-  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
-  const draggedIndexRef = useRef<number | null>(null);
+  // A rule or part of the script the editor can't show as a rule, read-only.
+  const [scriptView, setScriptView] = useState<{ title: string; note?: string; script: string; editable: boolean } | null>(null);
 
   // A message can collect only so many forwards on this server. The rules run
   // in the order listed, behind the out of office forwarding, and one that
@@ -336,26 +310,54 @@ export function FilterSettings() {
     [client, toggleRule, saveFilters, tNotifications]
   );
 
+  // A rule can be put back as it was, so it goes at once with an Undo (R3).
   const handleDelete = useCallback(
     async (ruleId: string) => {
-      const deletedRule = rules.find((r) => r.id === ruleId);
+      const before = useFilterStore.getState().rules;
+      const deletedRule = before.find((r) => r.id === ruleId);
+      if (!deletedRule) return;
       deleteRule(ruleId);
-      setDeleteConfirmId(null);
-      if (client) {
-        try {
-          await saveFilters(client);
-          toast.success(tNotifications("filters_deleted"));
-        } catch {
-          if (deletedRule) addRule(deletedRule);
-          toast.error(tNotifications("filters_save_failed"));
-        }
+      if (!client) return;
+      const putBack = () => useFilterStore.setState({ rules: before });
+      try {
+        await saveFilters(client);
+      } catch {
+        putBack();
+        toast.error(tNotifications("filters_save_failed"));
+        return;
       }
+      toast.success(tNotifications("filters_deleted"), {
+        action: {
+          label: tNotifications("rule_undo"),
+          onClick: () => {
+            if (useFilterStore.getState().rules.some((r) => r.id === ruleId)) return;
+            const current = useFilterStore.getState().rules;
+            putBack();
+            saveFilters(client).catch(() => {
+              useFilterStore.setState({ rules: current });
+              toast.error(tNotifications("filters_save_failed"));
+            });
+          },
+        },
+      });
     },
-    [client, rules, deleteRule, addRule, saveFilters, tNotifications]
+    [client, deleteRule, saveFilters, tNotifications]
   );
 
+  // A rule only sees new mail. Its dialog offers to sort what is already in
+  // the Inbox too, as Gmail's "Also apply filter to matching conversations"
+  // does: for the user's own account, where the Inbox can be searched.
+  const inboxOffer = useMemo(() => {
+    if (!isPrimaryAccount || !client) return null;
+    const inbox = storeMailboxes.find((m) => m.role === "inbox" && !m.isShared);
+    const target = inbox ? resolveMailboxRuleTarget(inbox) : null;
+    if (!inbox || !target || target.client !== client) return null;
+    const folder = localizeMailboxName(inbox.role, inbox.name, (k) => tSidebar(`mailboxes.${k}`));
+    return { inbox, target, folder };
+  }, [isPrimaryAccount, client, storeMailboxes, tSidebar]);
+
   const handleSaveRule = useCallback(
-    async (rule: FilterRule) => {
+    async (rule: FilterRule, options?: { applyTo: ApplyScope }) => {
       const previousRules = [...rules];
       if (editingRule) {
         updateRule(rule.id, rule);
@@ -371,10 +373,19 @@ export function FilterSettings() {
         } catch {
           useFilterStore.setState({ rules: previousRules });
           toast.error(tNotifications("filters_save_failed"));
+          return;
+        }
+        // The box in the dialog: run the saved rule over the Inbox now.
+        if (options?.applyTo && options.applyTo !== "new" && inboxOffer) {
+          void runRuleOnScope(inboxOffer.target, rule, options.applyTo, inboxOffer.inbox.id, {
+            running: (name) => t("editor.applying", { name }),
+            applied: (count) => tNotifications("rule_applied", { count }),
+            failed: tNotifications("rule_apply_failed"),
+          });
         }
       }
     },
-    [editingRule, updateRule, addRule, rules, client, saveFilters, tNotifications]
+    [editingRule, updateRule, addRule, rules, client, saveFilters, tNotifications, inboxOffer, t]
   );
 
   const handleSaveSieve = useCallback(
@@ -394,13 +405,17 @@ export function FilterSettings() {
     [client, setRawScript, saveFilters, tNotifications]
   );
 
+  const { dialogProps: confirmProps, confirm } = useConfirmDialog();
+  // The script typed in the raw editor is thrown away, so it asks first (R3).
   const handleResetToVisual = useCallback(async () => {
-    if (!showResetConfirm) {
-      setShowResetConfirm(true);
-      return;
-    }
+    const ok = await confirm({
+      title: t("reset_title"),
+      message: t("reset_warning"),
+      confirmText: t("confirm_reset"),
+      variant: "destructive",
+    });
+    if (!ok) return;
     resetToVisualBuilder();
-    setShowResetConfirm(false);
     if (client) {
       try {
         await saveFilters(client);
@@ -409,7 +424,7 @@ export function FilterSettings() {
         toast.error(tNotifications("filters_save_failed"));
       }
     }
-  }, [showResetConfirm, resetToVisualBuilder, client, saveFilters, tNotifications]);
+  }, [confirm, t, resetToVisualBuilder, client, saveFilters, tNotifications]);
 
   const handleValidate = useCallback(
     async (content: string) => {
@@ -419,36 +434,11 @@ export function FilterSettings() {
     [client, validateScript]
   );
 
-  const handleDragStart = useCallback(
-    (e: React.DragEvent, index: number) => {
-      draggedIndexRef.current = index;
-      e.dataTransfer.effectAllowed = "move";
-      e.dataTransfer.setData("text/plain", String(index));
-    },
-    []
-  );
-
-  const handleDragOver = useCallback(
-    (e: React.DragEvent, index: number) => {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = "move";
-      setDragOverIndex(index);
-    },
-    []
-  );
-
-  const handleDrop = useCallback(
-    async (e: React.DragEvent, dropIndex: number) => {
-      e.preventDefault();
-      setDragOverIndex(null);
-      const fromIndex = draggedIndexRef.current;
-      if (fromIndex === null || fromIndex === dropIndex) return;
-
+  // Dragging and the Move up / Move down buttons both end here.
+  const moveRule = useCallback(
+    async (fromIndex: number, dropIndex: number) => {
       const previousOrder = rules.map((r) => r.id);
-      const newOrder = [...previousOrder];
-      const [moved] = newOrder.splice(fromIndex, 1);
-      newOrder.splice(dropIndex, 0, moved);
-      reorderRules(newOrder);
+      reorderRules(moveItem(previousOrder, fromIndex, dropIndex));
 
       if (client) {
         try {
@@ -461,11 +451,7 @@ export function FilterSettings() {
     },
     [rules, reorderRules, client, saveFilters, tNotifications]
   );
-
-  const handleDragEnd = useCallback(() => {
-    draggedIndexRef.current = null;
-    setDragOverIndex(null);
-  }, []);
+  const reorder = useListReorder(rules.length, useCallback((from: number, to: number) => void moveRule(from, to), [moveRule]));
 
   if (!isSupported) {
     return (
@@ -503,294 +489,219 @@ export function FilterSettings() {
     );
   }
 
+  // The drag handles' column, kept for the rows without one so names line up.
+  const anyEditable = rules.some((r) => !isReadonlyRule(r));
+
+  const openEditor = (rule?: FilterRule) => {
+    setEditingRule(rule);
+    setShowRuleModal(true);
+  };
+
   return (
     <div className="space-y-6">
-      <SettingsSection id="rules" title={t("title")} description={t("description")}>
+      <SettingsSection
+        id="rules"
+        title={t("title")}
+        description={t("description")}
+        action={!isOpaque ? (
+          <Button data-search-label={t("add_rule")} onClick={() => openEditor()} data-testid="filter-new-rule">
+            <Plus className="w-4 h-4 me-2" />
+            {t("add_rule")}
+          </Button>
+        ) : undefined}
+      >
+        {/* The whole script was written by hand: it stays a script, opened in its editor. */}
         {isOpaque && (
-          <div className="flex items-start gap-2 p-3 rounded-md bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-sm text-amber-700 dark:text-amber-400">
-            <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
-            <div className="flex-1">
-              <p>{t("opaque_warning")}</p>
-              <div className="flex gap-3 mt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowSieveEditor(true)}
-                  className="text-primary hover:underline font-medium"
-                >
-                  {t("open_sieve_editor")}
-                </button>
-                {showResetConfirm ? (
-                  <span className="flex items-center gap-2">
-                    <span className="text-red-600 dark:text-red-400">{t("reset_warning")}</span>
-                    <button
-                      type="button"
-                      onClick={handleResetToVisual}
-                      className="text-red-600 dark:text-red-400 hover:underline font-medium"
-                    >
-                      {t("confirm_reset")}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowResetConfirm(false)}
-                      className="text-muted-foreground hover:underline"
-                    >
-                      {t("cancel")}
-                    </button>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleResetToVisual}
-                    className="text-red-600 dark:text-red-400 hover:underline font-medium flex items-center gap-1"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    {t("reset_to_visual")}
-                  </button>
-                )}
-              </div>
+          <div className="flex flex-col gap-3 py-3 border-y border-border sm:flex-row sm:items-start sm:justify-between" data-testid="filters-script-mode">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-foreground">{t("script_mode_title")}</p>
+              <p className="text-sm text-muted-foreground">{t("opaque_warning")}</p>
+            </div>
+            <div className="flex flex-shrink-0 flex-wrap gap-2">
+              <Button variant="outline" onClick={() => setShowSieveEditor(true)}>{t("open_sieve_editor")}</Button>
+              <Button variant="ghost" className="text-destructive hover:text-destructive" onClick={() => void handleResetToVisual()}>
+                {t("reset_to_visual")}
+              </Button>
             </div>
           </div>
         )}
 
+        {/* Out of office answers before the rules run, from its own page. */}
         {!isOpaque && vacationEnabled && (
-          <button
-            type="button"
-            onClick={() => {
-              try { localStorage.setItem('settings-active-tab', 'vacation'); } catch { /* ignore */ }
-              window.dispatchEvent(new CustomEvent('settings-tab-change', { detail: 'vacation' }));
-            }}
-            className="flex items-center gap-3 w-full p-3 rounded-md border border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-900/20 hover:bg-green-100 dark:hover:bg-green-900/30 transition-colors text-start"
-          >
-            <div className="flex items-center justify-center w-8 h-8 rounded-full bg-green-100 dark:bg-green-900/40">
-              <PalmtreeIcon className="w-4 h-4 text-green-600 dark:text-green-400" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <p className="text-sm font-medium text-green-700 dark:text-green-400">
-                {t("vacation_active")}
-              </p>
-              <p className="text-xs text-green-600/70 dark:text-green-400/70">
-                {t("vacation_active_description")}
-              </p>
-            </div>
-            <span className="text-xs text-green-600 dark:text-green-400 font-medium">
-              {t("vacation_configure")} &rarr;
-            </span>
-          </button>
-        )}
-
-        {!isOpaque && rules.length === 0 && !vacationEnabled && (
-          <div className="flex flex-col items-center py-8 text-muted-foreground">
-            <Filter className="w-10 h-10 mb-3 opacity-40" />
-            <p className="text-sm">{t("no_rules")}</p>
-          </div>
+          <SettingsLinkRow
+            label={t("vacation_active")}
+            description={t("vacation_active_description")}
+            button={t("vacation_configure")}
+            onClick={() => goToSettings("vacation")}
+          />
         )}
 
         {!isOpaque && forwardsIgnored && (
-          <p className="text-xs text-amber-600 dark:text-amber-400">
-            {t("forward_unavailable")}
-          </p>
+          <p className="text-sm text-amber-600 dark:text-amber-400">{t("forward_unavailable")}</p>
         )}
-
         {!isOpaque && tooManyForwards && (
-          <p className="text-xs text-amber-600 dark:text-amber-400">
-            {t("forward_limit", { count: redirectLimit })}
-          </p>
+          <p className="text-sm text-amber-600 dark:text-amber-400">{t("forward_limit", { count: redirectLimit })}</p>
         )}
 
-        {!isOpaque && rules.length > 0 && (
-          <div className="space-y-1" role="list" aria-label={t("rule_list")}>
+        {!isOpaque && rules.length === 0 && !serverRules && (
+          <p className="text-sm text-muted-foreground py-2">{t("no_rules")}</p>
+        )}
+
+        {!isOpaque && (rules.length > 0 || !!serverRules) && (
+          <ul className="border-t border-border" aria-label={t("rule_list")}>
             {rules.map((rule, index) => {
               const readonly = isReadonlyRule(rule);
-
-              if (readonly) {
-                const label = rule.originLabel || t("origin_external");
-                const tooltip = t("managed_by_tooltip", { source: label });
-                const hasStructuredSummary =
-                  rule.origin === "external" &&
-                  rule.conditions.length > 0 &&
-                  rule.actions.length > 0;
-                return (
-                  <div
-                    key={rule.id}
-                    role="listitem"
-                    className="flex items-start gap-3 p-3 rounded-md border border-border"
-                    title={tooltip}
-                  >
-                    <div className="pt-0.5 text-muted-foreground" aria-label={tooltip}>
-                      <Lock className="w-4 h-4" />
-                    </div>
-
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <p className="text-sm font-medium text-foreground truncate">
-                          {rule.name}
-                        </p>
-                        <span className="inline-flex items-baseline px-1.5 py-px rounded-sm bg-muted/60 text-muted-foreground text-[10px]">
-                          {label}
-                        </span>
-                      </div>
-                      {hasStructuredSummary ? (
-                        expandedFilterView ? (
-                          <VisualRuleSummary rule={rule} />
-                        ) : (
-                          <RuleSummary rule={rule} />
-                        )
-                      ) : rule.rawBlock ? (
-                        <pre className="mt-1.5 text-xs font-mono whitespace-pre-wrap break-all text-muted-foreground bg-muted rounded p-2 max-h-32 overflow-y-auto">
-                          {rule.rawBlock.trim()}
-                        </pre>
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              }
-
+              const summarised = rule.conditions.length > 0 && rule.actions.length > 0 && rule.origin !== "opaque";
+              // A rule nobody named carries the sentence the editor made of it: the summary says the same, once.
+              const unnamed = summarised && isAutomaticRuleName(rule.name);
+              const script = rule.rawBlock?.trim();
+              const app = originApp(rule);
+              const managedBy = app ? t("managed_by_tooltip", { source: app }) : undefined;
+              const open = readonly
+                ? (script ? () => setScriptView({ title: rule.name, note: managedBy, script, editable: true }) : undefined)
+                : () => openEditor(rule);
+              const body = (
+                <>
+                  {!unnamed && <span className="block text-sm font-medium text-foreground truncate" dir="auto">{rule.name}</span>}
+                  {summarised
+                    ? <RuleSummary rule={rule} primary={unnamed} />
+                    : <span className="block text-sm text-muted-foreground">{t("script_rule")}</span>}
+                  {/* On a phone under the rule, where there is no room beside it. */}
+                  {readonly && <span className="block text-xs text-muted-foreground sm:hidden">{app ?? t("made_elsewhere")}</span>}
+                </>
+              );
               return (
-                <div
+                <li
                   key={rule.id}
-                  role="listitem"
-                  draggable
-                  onDragStart={(e) => handleDragStart(e, index)}
-                  onDragOver={(e) => handleDragOver(e, index)}
-                  onDrop={(e) => handleDrop(e, index)}
-                  onDragEnd={handleDragEnd}
-                  className={`flex items-start gap-3 p-3 rounded-md border transition-colors ${
-                    dragOverIndex === index
-                      ? "border-primary bg-primary/5"
-                      : "border-border hover:bg-muted/50"
-                  } ${!rule.enabled ? "opacity-60" : ""}`}
+                  data-testid="filter-rule"
+                  data-rule-id={rule.id}
+                  {...(readonly ? { draggable: false } : reorder.rowProps(index))}
+                  className={cn(
+                    "group flex items-center gap-3 py-3 border-b border-border transition-colors",
+                    reorder.dragOverIndex === index && "bg-primary/5",
+                  )}
                 >
-                  <div
-                    className="cursor-grab active:cursor-grabbing text-muted-foreground hover:text-foreground pt-0.5"
-                    aria-label={t("drag_to_reorder")}
-                  >
-                    <GripVertical className="w-4 h-4" />
-                  </div>
-
-                  <div className="pt-0.5">
-                    <ToggleSwitch
-                      checked={rule.enabled}
-                      onChange={() => handleToggle(rule.id)}
-                    />
-                  </div>
-
-                  <div
-                    className="flex-1 min-w-0 cursor-pointer"
-                    onClick={() => {
-                      setEditingRule(rule);
-                      setShowRuleModal(true);
-                    }}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setEditingRule(rule);
-                        setShowRuleModal(true);
-                      }
-                    }}
-                  >
-                    <p className="text-sm font-medium text-foreground truncate">
-                      {rule.name}
-                    </p>
-                    {expandedFilterView ? (
-                      <VisualRuleSummary rule={rule} />
-                    ) : (
-                      <RuleSummary rule={rule} />
-                    )}
-                  </div>
-
-                  {deleteConfirmId === rule.id ? (
-                    <div className="flex items-center gap-1">
-                      <Button
-                        variant="destructive"
-                        size="sm"
-                        onClick={() => handleDelete(rule.id)}
-                      >
-                        {t("confirm_delete")}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setDeleteConfirmId(null)}
-                      >
-                        {t("cancel")}
-                      </Button>
-                    </div>
+                  {readonly ? (
+                    anyEditable && <span className="w-4 flex-shrink-0 max-sm:hidden" aria-hidden="true" />
                   ) : (
+                    <span className="flex-shrink-0 cursor-grab active:cursor-grabbing text-muted-foreground hover:text-foreground max-sm:hidden" title={t("drag_to_reorder")} aria-hidden="true">
+                      <GripVertical className="w-4 h-4" />
+                    </span>
+                  )}
+                  {open ? (
                     <button
                       type="button"
-                      onClick={() => setDeleteConfirmId(rule.id)}
-                      className="p-1.5 rounded hover:bg-muted text-muted-foreground hover:text-red-600 dark:hover:text-red-400 transition-colors"
-                      aria-label={t("delete_rule")}
+                      onClick={open}
+                      className={cn("min-w-0 flex-1 text-start rounded-sm", !rule.enabled && !readonly && "opacity-60")}
                     >
-                      <X className="w-4 h-4" />
+                      {body}
                     </button>
+                  ) : (
+                    <div className="min-w-0 flex-1">{body}</div>
                   )}
-                </div>
+                  {readonly ? (
+                    <span className="flex-shrink-0 text-xs text-muted-foreground max-sm:hidden" title={managedBy}>
+                      {app ?? t("made_elsewhere")}
+                    </span>
+                  ) : (
+                    <>
+                      {/* The order decides which rule runs first: also by keyboard, and by tap on a phone. */}
+                      <MoveButtons
+                        index={index}
+                        count={rules.length}
+                        name={rule.name}
+                        onMove={reorder.move}
+                        className="sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
+                      />
+                      <ToggleSwitch checked={rule.enabled} onChange={() => void handleToggle(rule.id)} ariaLabel={rule.name} />
+                    </>
+                  )}
+                </li>
               );
             })}
+
+            {/* Shown so nothing in the filters script runs out of the user's sight. */}
+            {serverRules && (
+              <li className="flex items-center gap-3 py-3 border-b border-border" data-testid="server-rules">
+                {anyEditable && <span className="w-4 flex-shrink-0 max-sm:hidden" aria-hidden="true" />}
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium text-foreground">{t("server_rules")}</p>
+                  <p className="text-sm text-muted-foreground">{t("server_rules_description")}</p>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="flex-shrink-0"
+                  onClick={() => setScriptView({ title: t("server_rules"), note: t("server_rules_description"), script: serverRules, editable: false })}
+                >
+                  {t("show_script")}
+                </Button>
+              </li>
+            )}
+          </ul>
+        )}
+
+        {isSaving && (
+          <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            {t("saving")}
+          </p>
+        )}
+
+        {/* For people who write the script by hand. The script mode above has its own button. */}
+        {!isOpaque && showRawEditor && (
+          <div
+            {...rawEditor.marker}
+            data-search-label={t("raw_editor")}
+            className="flex flex-col gap-2 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4"
+          >
+            <div className="min-w-0">
+              <p className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                {t("raw_editor")}
+                <TermInfo id="sieve" />
+              </p>
+              <p className="text-xs text-muted-foreground mt-1">{t("raw_editor_warning")}</p>
+            </div>
+            <Button variant="outline" size="sm" className="flex-shrink-0 self-start" onClick={() => setShowSieveEditor(true)} data-testid="filter-raw-editor">
+              {t("open_sieve_editor")}
+            </Button>
           </div>
         )}
       </SettingsSection>
 
-      <div className="flex items-center justify-between">
-        <div className="flex gap-2">
-          {!isOpaque && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setEditingRule(undefined);
-                setShowRuleModal(true);
-              }}
-            >
-              <Plus className="w-4 h-4 me-1" />
-              {t("add_rule")}
-            </Button>
-          )}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setShowSieveEditor(true)}
-          >
-            <Code className="w-4 h-4 me-1" />
-            {t("raw_editor")}
-          </Button>
-        </div>
-
-        <div className="flex items-center gap-3">
-          {isSaving && (
-            <div className="flex items-center gap-2 text-sm text-muted-foreground">
-              <Loader2 className="w-4 h-4 animate-spin" />
-              {t("saving")}
-            </div>
-          )}
-          {!isOpaque && rules.length > 0 && (
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-muted-foreground">{t("expanded_view")}</span>
-              <ToggleSwitch
-                checked={expandedFilterView}
-                onChange={(v) => updateSetting("expandedFilterView", v)}
-              />
-            </div>
-          )}
-        </div>
-      </div>
-
       {showRuleModal && (
-        <FilterRuleModal
+        <RuleEditor
           rule={editingRule}
+          previewMatches={inboxOffer ? (r, o) => previewRule(inboxOffer.target, r, { ...o, folderId: inboxOffer.inbox.id }) : undefined}
+          onDelete={editingRule ? () => {
+            const id = editingRule.id;
+            setShowRuleModal(false);
+            setEditingRule(undefined);
+            void handleDelete(id);
+          } : undefined}
           mailboxes={mailboxes}
           maxRedirects={sieveCapabilities?.maxNumberRedirects}
           periodsSupported={supportsPeriods(sieveCapabilities?.sieveExtensions)}
+          regexSupported={supportsRegex(sieveCapabilities?.sieveExtensions)}
           forwardsBefore={forwardsOfEdited.before}
           forwardsAfter={forwardsOfEdited.after}
+          offerApplyToExisting={!!inboxOffer}
+          applyExistingFolder={inboxOffer?.folder}
           onSave={handleSaveRule}
           onClose={() => {
             setShowRuleModal(false);
             setEditingRule(undefined);
           }}
+        />
+      )}
+
+      {scriptView && (
+        <ScriptView
+          title={scriptView.title}
+          note={scriptView.note}
+          script={scriptView.script}
+          onEdit={scriptView.editable ? () => { setScriptView(null); setShowSieveEditor(true); } : undefined}
+          onClose={() => setScriptView(null)}
         />
       )}
 
@@ -802,6 +713,7 @@ export function FilterSettings() {
           onValidate={handleValidate}
         />
       )}
+      <ConfirmDialog {...confirmProps} />
     </div>
   );
 }

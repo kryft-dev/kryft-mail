@@ -2,12 +2,24 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslations, useLocale } from "next-intl";
-import { Search, X, RefreshCw, Loader2, Lock, AlertCircle, BookUser, CheckSquare, Square, ChevronLeft, ChevronRight, Menu, Users, MapPin, Box } from "@/components/icons";
-import { Input } from "@/components/ui/input";
+import { Search, RefreshCw, Loader2, Lock, AlertCircle, ChevronLeft, ChevronRight, Menu, UsersGroup, MapPin, Box, Printer, Building } from "@/components/icons";
+import { SelectBox } from "@/components/ui/select-box";
+import { SearchableSelect, type SearchableOption } from "@/components/ui/searchable-select";
+import { ToolbarButton, ToolbarSearch } from "@/components/ui/toolbar";
 import { Avatar } from "@/components/ui/avatar";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
 import type { IJMAPClient } from "@/lib/jmap/client-interface";
+import {
+  buildDepartmentTree,
+  departmentPathOf,
+  inDepartment,
+  matchesDirectorySearch,
+  profileKey,
+  type DirectoryProfile,
+} from "@/lib/contacts/employee-directory";
+import { useDirectoryProfiles } from "@/hooks/use-directory-profiles";
 import { useContactStore, type DirectoryEntry } from "@/stores/contact-store";
+import { DirectoryListPrint } from "./contact-print-views";
 
 export const DIRECTORY_PAGE_SIZE = 50;
 
@@ -16,20 +28,34 @@ export function directoryKey(entry: DirectoryEntry): string {
   return entry.email.toLowerCase();
 }
 
-export function filterDirectory(entries: DirectoryEntry[], query: string, locale?: string): DirectoryEntry[] {
-  const q = query.trim().toLowerCase();
-  const matched = q
-    ? entries.filter((e) =>
-      e.name.toLowerCase().includes(q) ||
-      e.email.toLowerCase().includes(q) ||
-      (e.description?.toLowerCase().includes(q) ?? false))
+/**
+ * The entries a search leaves, by name. With profiles, a search also finds
+ * people by title, department and expertise (lib/contacts/employee-directory).
+ */
+export function filterDirectory(
+  entries: DirectoryEntry[],
+  query: string,
+  locale?: string,
+  profiles?: ReadonlyMap<string, DirectoryProfile>,
+): DirectoryEntry[] {
+  const matched = query.trim()
+    ? entries.filter((e) => matchesDirectorySearch(e, profiles?.get(profileKey(e.email)), query))
     : entries;
   const collator = new Intl.Collator(locale, { sensitivity: "base" });
   return [...matched].sort((a, b) => collator.compare(a.name, b.name) || collator.compare(a.email, b.email));
 }
 
+/** People, groups or both (#1600). Resources and locations only show under All. */
+export type DirectoryTypeFilter = "all" | "people" | "groups";
+
+export function filterDirectoryByType(entries: DirectoryEntry[], filter: DirectoryTypeFilter): DirectoryEntry[] {
+  if (filter === "people") return entries.filter((e) => !e.type || e.type === "individual");
+  if (filter === "groups") return entries.filter((e) => e.type === "group");
+  return entries;
+}
+
 function TypeIcon({ type }: { type: DirectoryEntry["type"] }) {
-  if (type === "group") return <Users className="w-3.5 h-3.5" />;
+  if (type === "group") return <UsersGroup className="w-3.5 h-3.5" />;
   if (type === "location") return <MapPin className="w-3.5 h-3.5" />;
   if (type === "resource") return <Box className="w-3.5 h-3.5" />;
   return null;
@@ -45,7 +71,24 @@ interface DirectoryBrowserProps {
   activeKey?: string | null;
   onMenuClick?: () => void;
   autoFocusSearch?: boolean;
+  /** Print the entries the search leaves (all pages). */
+  onPrint?: () => void;
+  /** Set while the list is being printed. */
+  printing?: boolean;
   className?: string;
+  /**
+   * Browse these instead of the server's directory (the recipient picker's
+   * Contacts tab): nothing is fetched and there is nothing to refresh.
+   */
+  entries?: DirectoryEntry[];
+  /** With `entries`: the list's name and what an empty list or search says. */
+  labels?: { list: string; emptyTitle: string; emptyHint?: string; noMatch: string };
+  /**
+   * The department shown (a departmentKey, "" for all), when the caller keeps
+   * it: the open entry's department links set it. Kept here otherwise.
+   */
+  department?: string;
+  onDepartmentChange?: (department: string) => void;
 }
 
 /**
@@ -61,28 +104,76 @@ export function DirectoryBrowser({
   activeKey,
   onMenuClick,
   autoFocusSearch,
+  onPrint,
+  printing = false,
   className,
+  entries: ownEntries,
+  labels,
+  department,
+  onDepartmentChange,
 }: DirectoryBrowserProps) {
   const t = useTranslations("contacts.directory");
   const tContacts = useTranslations("contacts");
+  const tCommon = useTranslations("common");
   const locale = useLocale();
-  const entries = useContactStore((s) => s.directoryPrincipals);
-  const status = useContactStore((s) => s.directoryStatus);
+  const directoryEntries = useContactStore((s) => s.directoryPrincipals);
+  const directoryStatus = useContactStore((s) => s.directoryStatus);
+  const entries = ownEntries ?? directoryEntries;
+  const status = ownEntries ? "ready" : directoryStatus;
   const fetchDirectory = useContactStore((s) => s.fetchDirectory);
+  // Profiles belong to the server's directory, not to a list handed in.
+  const profiles = useDirectoryProfiles(ownEntries ? null : directoryEntries);
   const [query, setQuery] = useState("");
-  const [page, setPage] = useState(0);
+  const [ownDepartment, setOwnDepartment] = useState("");
+  const departmentValue = department ?? ownDepartment;
+  // A page belongs to the department it was turned in: another one starts at the top.
+  const [pageState, setPageState] = useState({ page: 0, department: departmentValue });
+  const page = pageState.department === departmentValue ? pageState.page : 0;
+  const setPage = (next: number) => setPageState({ page: next, department: departmentValue });
+  const [typeFilter, setTypeFilter] = useState<DirectoryTypeFilter>("all");
   const searchRef = useRef<HTMLInputElement>(null);
 
   // The directory loads at sign-in; fetch here only if that never ran.
   useEffect(() => {
-    if (client && status === "idle") void fetchDirectory(client);
-  }, [client, status, fetchDirectory]);
+    if (!ownEntries && client && status === "idle") void fetchDirectory(client);
+  }, [ownEntries, client, status, fetchDirectory]);
 
   useEffect(() => {
     if (autoFocusSearch) searchRef.current?.focus();
   }, [autoFocusSearch]);
 
-  const filtered = useMemo(() => filterDirectory(entries, query, locale), [entries, query, locale]);
+  // The type switch only appears when the directory holds both kinds.
+  const offersTypes = useMemo(
+    () => entries.some((e) => e.type === "group") && entries.some((e) => !e.type || e.type === "individual"),
+    [entries],
+  );
+  const activeType = offersTypes ? typeFilter : "all";
+
+  // Departments to browse, from the profiles' organization units.
+  const departments = useMemo(() => buildDepartmentTree(profiles.values(), locale), [profiles, locale]);
+  const currentDepartment = departments.find((d) => d.key === departmentValue);
+  const activeDepartment = currentDepartment ? departmentPathOf(currentDepartment.key) : null;
+  const setDepartment = (next: string) => {
+    if (onDepartmentChange) onDepartmentChange(next);
+    else setOwnDepartment(next);
+  };
+  const departmentOptions = useMemo<SearchableOption[]>(() => [
+    { value: "", label: t("filter_all") },
+    ...departments.map((d) => ({
+      value: d.key,
+      label: d.name,
+      // The units above it: two teams of one name stay apart.
+      hint: d.path.length > 1 ? d.path.slice(0, -1).join(" / ") : undefined,
+    })),
+  ], [departments, t]);
+
+  const filtered = useMemo(() => {
+    const byType = filterDirectoryByType(entries, activeType);
+    const inScope = activeDepartment
+      ? byType.filter((e) => inDepartment(profiles.get(profileKey(e.email)), activeDepartment))
+      : byType;
+    return filterDirectory(inScope, query, locale, profiles);
+  }, [entries, activeType, activeDepartment, profiles, query, locale]);
   const pageCount = Math.max(1, Math.ceil(filtered.length / DIRECTORY_PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
   const pageEntries = filtered.slice(currentPage * DIRECTORY_PAGE_SIZE, (currentPage + 1) * DIRECTORY_PAGE_SIZE);
@@ -109,94 +200,127 @@ export function DirectoryBrowser({
   };
 
   let placeholder: React.ReactNode = null;
-  if (entries.length === 0) {
+  if (entries.length === 0 && ownEntries) {
+    placeholder = <StatePanel icon={<Building className="w-12 h-12" stroke={1.5} />} title={labels?.emptyTitle ?? t("empty_title")} hint={labels?.emptyHint} />;
+  } else if (entries.length === 0) {
     if (loading) {
       placeholder = (
-        <StatePanel icon={<Loader2 className="w-6 h-6 animate-spin" />} title={t("loading")} />
+        <StatePanel icon={<Loader2 className="w-12 h-12 animate-spin" />} title={t("loading")} />
       );
     } else if (status === "unavailable" || !client) {
-      placeholder = <StatePanel icon={<BookUser className="w-6 h-6" />} title={t("unavailable_title")} hint={t("unavailable_hint")} />;
+      placeholder = <StatePanel icon={<Building className="w-12 h-12" stroke={1.5} />} title={t("unavailable_title")} hint={t("unavailable_hint")} />;
     } else if (status === "forbidden") {
-      placeholder = <StatePanel icon={<Lock className="w-6 h-6" />} title={t("forbidden_title")} hint={t("forbidden_hint")} onRetry={refresh} retryLabel={t("retry")} />;
+      placeholder = <StatePanel icon={<Lock className="w-12 h-12" stroke={1.5} />} title={t("forbidden_title")} hint={t("forbidden_hint")} onRetry={refresh} retryLabel={t("retry")} />;
     } else if (status === "error") {
-      placeholder = <StatePanel icon={<AlertCircle className="w-6 h-6" />} title={t("error_title")} hint={t("error_hint")} onRetry={refresh} retryLabel={t("retry")} />;
+      placeholder = <StatePanel icon={<AlertCircle className="w-12 h-12" stroke={1.5} />} title={t("error_title")} hint={t("error_hint")} onRetry={refresh} retryLabel={t("retry")} />;
     } else {
-      placeholder = <StatePanel icon={<BookUser className="w-6 h-6" />} title={t("empty_title")} hint={t("empty_hint")} />;
+      placeholder = <StatePanel icon={<Building className="w-12 h-12" stroke={1.5} />} title={t("empty_title")} hint={t("empty_hint")} />;
     }
   } else if (filtered.length === 0) {
-    placeholder = <StatePanel icon={<Search className="w-6 h-6" />} title={t("no_match")} />;
+    placeholder = <StatePanel icon={<Search className="w-12 h-12" stroke={1.5} />} title={labels?.noMatch ?? t("no_match")} />;
   }
 
   return (
     <div className={cn("flex flex-col h-full min-h-0", className)}>
-      <div className="border-b border-border bg-background px-3 py-3">
-        <div className="flex items-center gap-1.5">
+      <div className="border-b border-border bg-background">
+        <div className="px-3 h-14 flex items-center gap-1">
           {onMenuClick && (
-            <button
-              type="button"
-              onClick={onMenuClick}
-              className="flex-shrink-0 p-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-              aria-label={tContacts("open_categories")}
-            >
-              <Menu className="w-4 h-4" />
-            </button>
+            <ToolbarButton label={tContacts("open_categories")} onClick={onMenuClick}>
+              <Menu />
+            </ToolbarButton>
           )}
-          <button
-            type="button"
-            onClick={togglePage}
-            disabled={pageEntries.length === 0}
-            className={cn(
-              "flex-shrink-0 p-2 rounded-md transition-colors disabled:opacity-50",
-              selected.size > 0 ? "bg-primary/10 text-primary" : "text-muted-foreground hover:text-foreground hover:bg-muted",
-            )}
-            title={pageAllSelected ? t("deselect_page") : t("select_page")}
-            aria-label={pageAllSelected ? t("deselect_page") : t("select_page")}
-          >
-            {pageAllSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
-          </button>
-          <div className="relative flex-1">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-            <Input
-              ref={searchRef}
-              type="text"
-              placeholder={t("search_placeholder")}
-              value={query}
-              onChange={(e) => { setQuery(e.target.value); setPage(0); }}
-              className={cn("ps-9 h-9", query && "pe-8")}
-              aria-label={t("search_placeholder")}
+          <span className="flex w-6 shrink-0 justify-center">
+            <SelectBox
+              checked={pageAllSelected}
+              mixed={!pageAllSelected && pageEntries.some((e) => selected.has(directoryKey(e)))}
+              visible
+              onToggle={togglePage}
+              label={pageAllSelected ? t("deselect_page") : t("select_page")}
             />
-            {query && (
-              <button
-                type="button"
-                onClick={() => { setQuery(""); setPage(0); }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-full hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
-                aria-label={tContacts("clear_search")}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={refresh}
-            disabled={!client || status === "loading" || status === "unavailable"}
-            className="flex-shrink-0 p-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-50"
-            title={t("refresh")}
-            aria-label={t("refresh")}
-          >
-            <RefreshCw className={cn("w-4 h-4", status === "loading" && "animate-spin")} />
-          </button>
+          </span>
+          <ToolbarSearch
+            ref={searchRef}
+            className="flex-1"
+            placeholder={profiles.size > 0 ? tContacts("search_placeholder") : t("search_placeholder")}
+            aria-label={profiles.size > 0 ? tContacts("search_placeholder") : t("search_placeholder")}
+            autoComplete="off"
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); setPage(0); }}
+            onClear={() => { setQuery(""); setPage(0); }}
+            clearLabel={tContacts("clear_search")}
+          />
+          {!ownEntries && (
+            <ToolbarButton
+              label={t("refresh")}
+              onClick={refresh}
+              disabled={!client || status === "loading" || status === "unavailable"}
+            >
+              <RefreshCw className={cn(status === "loading" && "animate-spin [animation-direction:reverse]")} />
+            </ToolbarButton>
+          )}
+          {onPrint && (
+            <ToolbarButton label={tCommon("print")} onClick={onPrint}>
+              <Printer />
+            </ToolbarButton>
+          )}
         </div>
-        {entries.length > 0 && (status === "error" || status === "forbidden") && (
-          <p role="alert" className="mt-2 text-xs text-destructive">{t("refresh_failed")}</p>
+        {(offersTypes || departments.length > 0) && (
+          <div className="mx-3 mb-2 flex items-center gap-2">
+          {offersTypes && (
+            <div role="radiogroup" aria-label={t("filter_label")} className="inline-flex shrink-0 gap-0.5 rounded-md border border-input p-0.5">
+              {([
+                ["all", t("filter_all")],
+                ["people", t("filter_people")],
+                ["groups", t("filter_groups")],
+              ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={activeType === value}
+                  onClick={() => { setTypeFilter(value); setPage(0); }}
+                  className={cn(
+                    "flex items-center gap-1.5 px-2.5 py-1 text-xs rounded transition-colors",
+                    activeType === value ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {value === "groups" && <UsersGroup className="w-3.5 h-3.5" />}
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          {departments.length > 0 && (
+            <SearchableSelect
+              className="flex-1 min-w-0"
+              buttonClassName="h-8 py-0 text-xs bg-background border-input"
+              value={currentDepartment ? currentDepartment.key : ""}
+              options={departmentOptions}
+              onSelect={setDepartment}
+              ariaLabel={[tContacts("form.department"), currentDepartment?.name ?? t("filter_all")].join(" / ")}
+              searchLabel={tCommon("search")}
+              noMatchLabel={tContacts("empty_search")}
+            />
+          )}
+          </div>
+        )}
+        {entries.length > 0 && status === "error" && (
+          <p role="alert" className="px-3 pb-2 -mt-1 text-xs text-destructive">{t("refresh_failed")}</p>
+        )}
+        {/* A refused listing (Stalwart 1.0 with directory queries off) still
+            holds the principals the user knows; nothing failed to refresh. */}
+        {entries.length > 0 && status === "forbidden" && (
+          <p role="status" className="px-3 pb-2 -mt-1 text-xs text-muted-foreground">{t("forbidden_hint")}</p>
         )}
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto" role="list" aria-label={t("title")}>
+      <div className="flex-1 min-h-0 overflow-y-auto" role="list" aria-label={labels?.list ?? t("title")}>
         {placeholder ?? pageEntries.map((entry) => {
           const key = directoryKey(entry);
           const checked = selected.has(key);
-          const showEmail = entry.name !== entry.email;
+          // A person's job title says more in a list than the address the name came from.
+          const jobTitle = profiles.get(profileKey(entry.email))?.titles[0];
+          const secondLine = jobTitle ?? (entry.name !== entry.email ? entry.email : null);
           return (
             <div
               key={key}
@@ -208,16 +332,12 @@ export function DirectoryBrowser({
                 checked && activeKey !== key && "bg-selection/60",
               )}
             >
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={checked}
-                aria-label={t("select_entry", { name: entry.name })}
-                onClick={(e) => { e.stopPropagation(); toggle(entry); }}
-                className={cn("p-1 rounded flex-shrink-0 hover:bg-muted/50", checked ? "text-primary" : "text-muted-foreground")}
-              >
-                {checked ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
-              </button>
+              <SelectBox
+                checked={checked}
+                visible
+                onToggle={() => toggle(entry)}
+                label={t("select_entry", { name: entry.name })}
+              />
               <Avatar name={entry.name} email={entry.email} size="sm" className="flex-shrink-0" />
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-1.5 text-sm font-medium">
@@ -228,7 +348,7 @@ export function DirectoryBrowser({
                     </span>
                   )}
                 </div>
-                {showEmail && <div className="text-xs text-muted-foreground truncate">{entry.email}</div>}
+                {secondLine && <div className="text-xs text-muted-foreground truncate">{secondLine}</div>}
               </div>
             </div>
           );
@@ -253,7 +373,7 @@ export function DirectoryBrowser({
                 className="p-1.5 rounded-md hover:bg-muted hover:text-foreground disabled:opacity-40 disabled:hover:bg-transparent"
                 aria-label={t("previous_page")}
               >
-                <ChevronLeft className="w-4 h-4 rtl:rotate-180" />
+                <ChevronLeft className="w-4 h-4" />
               </button>
               <span className="tabular-nums">{t("page", { page: currentPage + 1, count: pageCount })}</span>
               <button
@@ -263,12 +383,13 @@ export function DirectoryBrowser({
                 className="p-1.5 rounded-md hover:bg-muted hover:text-foreground disabled:opacity-40 disabled:hover:bg-transparent"
                 aria-label={t("next_page")}
               >
-                <ChevronRight className="w-4 h-4 rtl:rotate-180" />
+                <ChevronRight className="w-4 h-4" />
               </button>
             </div>
           )}
         </div>
       )}
+      {printing && <DirectoryListPrint entries={filtered} searchQuery={query} />}
     </div>
   );
 }

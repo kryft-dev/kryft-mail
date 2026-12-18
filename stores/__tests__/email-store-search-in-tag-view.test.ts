@@ -6,6 +6,7 @@ import { useMessageListTabsStore } from '../message-list-tabs-store';
 import { DEFAULT_SEARCH_FILTERS } from '@/lib/jmap/search-utils';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
+import { makeClientDouble } from '@/lib/__tests__/helpers/client-double';
 
 // Selecting a tag does not clear an active search (`handleTagSelect` leaves
 // searchQuery/searchFilters alone, and `selectKeyword` leaves selectedMailbox),
@@ -58,14 +59,14 @@ function makeClient() {
       hasMore: position + limit < rows.length,
     };
   });
-  return {
+  return makeClientDouble({
     getEmails,
     searchEmails: vi.fn(async () => ({ emails: [], total: 0, hasMore: false })),
     advancedSearchEmails: vi.fn(async () => ({ emails: [], total: 0, hasMore: false })),
     getSomeEmails: vi.fn(async () => []),
     getThreads: vi.fn(async () => []),
     getAccountId: () => 'me',
-  } as unknown as IJMAPClient & { getEmails: typeof getEmails };
+  }) as unknown as IJMAPClient & { getEmails: typeof getEmails };
 }
 
 /** The `extraFilter` of every tag-view getEmails call. */
@@ -131,6 +132,27 @@ describe('searching inside a tag view narrows the tag', () => {
     await useEmailStore.getState().refreshCurrentMailbox(client);
 
     expect(useEmailStore.getState().emails.map(e => e.id).sort()).toEqual(['grp-1', 'own-1']);
-    for (const f of filtersOf(client)) expect(f).toBeUndefined();
+    // Only the team notes are left out.
+    for (const f of filtersOf(client)) expect(f).toEqual({ notKeyword: '$bulwark-note' });
+  });
+
+  it('sends quoted phrases and prefixes as conditions of their own on every tag-view path', async () => {
+    const expected = { operator: 'AND', conditions: [{ text: '"invoice team"' }, { text: 'inv*' }, { notKeyword: '$bulwark-note' }] };
+    const steps: Array<() => Promise<void>> = [
+      () => useEmailStore.getState().searchEmails(client, '"invoice team" inv*'),
+      () => useEmailStore.getState().fetchEmails(client, ownInbox.id),
+      () => useEmailStore.getState().refreshCurrentMailbox(client),
+      async () => {
+        useEmailStore.setState({ hasMoreEmails: true, isLoadingMore: false });
+        await useEmailStore.getState().loadMoreEmails(client);
+      },
+    ];
+    for (const step of steps) {
+      client.getEmails.mockClear();
+      await step();
+      const applied = filtersOf(client);
+      expect(applied.length).toBeGreaterThan(0);
+      for (const f of applied) expect(f).toEqual(expected);
+    }
   });
 });

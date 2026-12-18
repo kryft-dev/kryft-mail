@@ -54,6 +54,19 @@ describe('syncVacationWithFilters with a narrowed auto-reply', () => {
     expect(server.content('filters')).toContain(NARROWED);
   });
 
+  it('narrows the include again when the auto-reply comes back on while the filters stay active', async () => {
+    // A server that keeps the filters active beside the auto-reply (the
+    // legacy-proxy's master script) includes the vacation script for every
+    // sender unless the filters include it themselves.
+    const server = stalwart([
+      { name: 'filters', content: filters([rule('a')], { vacationAudience: external }), isActive: true },
+      vacationScript(false),
+    ]);
+    await syncVacationWithFilters(server.client, true, 'b');
+    expect(server.active()).toBe('filters');
+    expect(server.content('filters')).toContain(`${NARROWED}\n    ${INCLUDE}\n}`);
+  });
+
   it('answers everyone again once the choice is cleared', async () => {
     const server = stalwart([
       { name: 'filters', content: filters([rule('a')], { includeVacation: true, vacationAudience: external }), isActive: true },
@@ -140,6 +153,24 @@ describe('vacation store with a narrowed auto-reply', () => {
     expect(server.content('filters')).toContain(NARROWED);
     expect(server.client.setVacationResponse.mock.calls[0][0]).not.toHaveProperty('audience');
     expect(useVacationStore.getState().audience).toEqual(external);
+  });
+
+  it('leaves the test as it is whatever the period of the auto-reply: a "vacation" script only answers', async () => {
+    const server = stalwart([{ name: 'filters', content: filters([rule('a')]), isActive: true }], [...EXTENSIONS, 'date', 'relational']);
+    const narrowed = `# Vacation auto-reply\n${NARROWED}\n    ${INCLUDE}\n}\n`;
+    await useVacationStore.getState().fetchVacationResponse(server.client);
+    await useVacationStore.getState().updateVacationResponse(server.client, {
+      isEnabled: true, fromDate: '2026-12-24T08:00:00Z', toDate: '2027-01-06T17:30:00Z', audience: external,
+    });
+    expect(server.content('filters')).toContain(narrowed);
+    expect(server.content('filters')).not.toContain('currentdate');
+    expect(parseScript(server.content('filters')).vacationAudience).toEqual(external);
+
+    await useVacationStore.getState().updateVacationResponse(server.client, { isEnabled: true, fromDate: '2026-12-23T08:00:00Z' });
+    expect(server.active()).toBe('filters');
+    expect(server.content('filters')).toContain(narrowed);
+    expect(server.content('filters')).not.toContain('currentdate');
+    expect(parseScript(server.content('filters')).vacationAudience).toEqual(external);
   });
 
   it('says when the auto-reply was saved but the choice of who gets it was not', async () => {

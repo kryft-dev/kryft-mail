@@ -2,10 +2,8 @@
 
 import { useEffect, useCallback, useRef } from "react";
 import { Email } from "@/lib/jmap/types";
-import { isEditableEventTarget } from "@/lib/keyboard";
+import { isActivatableEventTarget, isAppShortcutBlocked, isEventInside, isSingleCharacterKey, shortcutKey } from "@/lib/keyboard";
 import { keyboardHooks } from "@/lib/plugin-hooks";
-import type { InterfaceLayout } from "@/stores/settings-store";
-import type { FeatureGates } from "@/lib/admin/types";
 
 export interface KeyboardShortcutHandlers {
   // Navigation
@@ -69,38 +67,29 @@ export interface UseKeyboardShortcutsOptions {
    * and enables the `g` sequences.
    */
   mountainViewKeys?: boolean;
+  /**
+   * False turns off every shortcut that is a single character without Ctrl,
+   * Alt or ⌘ (WCAG 2.1.4): j, k, e, #, the `g` sequences. Delete, the arrows,
+   * Enter, Escape and Ctrl+A keep working.
+   */
+  singleKeyShortcuts?: boolean;
+  /**
+   * Where the arrow keys and Ctrl/Cmd+A act: only while the focus is in the
+   * message list, so elsewhere they still scroll the reading pane, move a
+   * resize handle or select the page's text.
+   */
+  listSelector?: string;
   emails: Email[];
   selectedEmailId?: string;
   selectionCount?: number;
   handlers: KeyboardShortcutHandlers;
 }
 
-// Shortcuts must fire regardless of the active keyboard layout (e.g. Cyrillic,
-// Greek). Derive the key from the PHYSICAL key (event.code) instead of the
-// layout-dependent event.key: letters from KeyA..KeyZ, and the symbol shortcuts
-// (/, ?, #, !) from their US-QWERTY positions so they stay reachable on non-Latin
-// layouts. Arrows/Enter/Escape keep event.key, which is already layout-neutral.
-function physicalShortcutKey(event: KeyboardEvent): string {
-  const code = event.code;
-  if (code && code.length === 4 && code.startsWith("Key")) {
-    return code.charAt(3).toLowerCase();
-  }
-  switch (code) {
-    case "Slash":
-      return event.shiftKey ? "?" : "/";
-    case "Digit1":
-      if (event.shiftKey) return "!";
-      break;
-    case "Digit3":
-      if (event.shiftKey) return "#";
-      break;
-  }
-  return event.key.toLowerCase();
-}
-
 export function useKeyboardShortcuts({
   enabled = true,
   mountainViewKeys = false,
+  singleKeyShortcuts = true,
+  listSelector = "#message-list",
   emails,
   selectedEmailId,
   selectionCount = 0,
@@ -122,10 +111,20 @@ export function useKeyboardShortcuts({
       // Don't trigger shortcuts when typing in inputs. Must be event-based
       // (composedPath), not document.activeElement: the QuotedHtml island's
       // shadow root retargets activeElement to its plain-div host (#654).
-      if (isEditableEventTarget(event)) return;
+      // Nor while a dialog, menu or popup is open: Delete in the shortcuts
+      // help deleted the message behind it.
+      if (isAppShortcutBlocked(event)) return;
+      if (!singleKeyShortcuts && isSingleCharacterKey(event)) {
+        if (pendingGoTo.current !== null) {
+          clearTimeout(pendingGoTo.current);
+          pendingGoTo.current = null;
+        }
+        return;
+      }
+      if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !isEventInside(event, listSelector)) return;
 
       const h = handlersRef.current;
-      const key = physicalShortcutKey(event);
+      const key = shortcutKey(event);
       const keyName = `${event.ctrlKey || event.metaKey ? "mod+" : ""}${event.shiftKey && key.length === 1 && /[a-z]/.test(key) ? "shift+" : ""}${key}`;
       // Runs a shortcut's action. Plugins may stop it first (onBeforeShortcut)
       // and hear about it after; with no plugin listening it runs at once.
@@ -148,7 +147,10 @@ export function useKeyboardShortcuts({
       if (event.ctrlKey || event.metaKey) {
         switch (key) {
           case "a":
-            // Ctrl/Cmd + A: Select all
+            // Ctrl/Cmd + A: Select all, from the message list only. With
+            // nothing to select here (a Pro message tab), or from the reading
+            // pane, it stays the browser's select-all (#1993).
+            if (!h.onSelectAll || !isEventInside(event, listSelector)) return;
             event.preventDefault();
             run("select-all", h.onSelectAll);
             return;
@@ -174,10 +176,14 @@ export function useKeyboardShortcuts({
         }
       }
 
+      // A key without a handler here is left alone, default and all: this page
+      // can stay mounted behind another Pro tab with only a few of its handlers,
+      // and the Calendar and Contacts tabs skip a key someone already claimed.
       switch (key) {
         // Navigation
         case "j":
         case "arrowdown":
+          if (!h.onNextEmail && !(event.shiftKey && h.onExtendSelection)) break;
           event.preventDefault();
           if (event.shiftKey && h.onExtendSelection) {
             const extend = h.onExtendSelection;
@@ -189,6 +195,7 @@ export function useKeyboardShortcuts({
 
         case "k":
         case "arrowup":
+          if (!h.onPreviousEmail && !(event.shiftKey && h.onExtendSelection)) break;
           event.preventDefault();
           if (event.shiftKey && h.onExtendSelection) {
             const extend = h.onExtendSelection;
@@ -200,6 +207,8 @@ export function useKeyboardShortcuts({
 
         case "enter":
         case "o":
+          // Enter on a focused link or button (the skip link) is the control's.
+          if (key === "enter" && isActivatableEventTarget(event)) break;
           if (selectedEmailId) {
             event.preventDefault();
             run("open-email", h.onOpenEmail);
@@ -207,6 +216,7 @@ export function useKeyboardShortcuts({
           break;
 
         case "escape":
+          if (!h.onCloseEmail && !h.onDeselectAll) break;
           event.preventDefault();
           run("close", h.onCloseEmail || h.onDeselectAll ? () => { h.onCloseEmail?.(); h.onDeselectAll?.(); } : undefined);
           break;
@@ -283,22 +293,26 @@ export function useKeyboardShortcuts({
 
         // Global actions
         case "c":
+          if (!h.onCompose) break;
           event.preventDefault();
           run("compose", h.onCompose);
           break;
 
         case "/":
+          if (!h.onFocusSearch) break;
           event.preventDefault();
           run("focus-search", h.onFocusSearch);
           break;
 
         case "?":
+          if (!h.onShowHelp) break;
           event.preventDefault();
           run("show-help", h.onShowHelp);
           break;
 
         case "g":
           if (event.shiftKey) {
+            if (!h.onRefresh) break;
             event.preventDefault();
             run("refresh", h.onRefresh);
           } else if (mountainViewKeys && h.onGoToMailbox) {
@@ -325,14 +339,14 @@ export function useKeyboardShortcuts({
 
         // Navigation: next unread, as in Thunderbird (#514)
         case "n":
-          if (!event.shiftKey) {
+          if (!event.shiftKey && h.onNextUnread) {
             event.preventDefault();
             run("next-unread", h.onNextUnread);
           }
           break;
       }
     },
-    [selectedEmailId, selectionCount, mountainViewKeys]
+    [selectedEmailId, selectionCount, mountainViewKeys, singleKeyShortcuts, listSelector]
   );
 
   // A pending sequence must not outlive the hook.
@@ -379,58 +393,7 @@ export function useKeyboardShortcuts({
   return { getAdjacentEmailIndex };
 }
 
-/**
- * One row of the help modal. `layout` limits a row to one interface layout:
- * Mountain View adds the `g` sequences and gives `x` to selection.
- */
-export interface ShortcutEntry {
-  readonly key: string;
-  readonly description: string;
-  readonly layout?: InterfaceLayout;
-  /** Listed only in the Pro shell, or only outside it. */
-  readonly shell?: "pro" | "standard";
-  /** Listed only while this admin policy feature gate is on. */
-  readonly feature?: keyof FeatureGates;
-}
-
-// Shortcut definitions for the help modal
-export const KEYBOARD_SHORTCUTS = {
-  navigation: [
-    { key: "j / ↓", description: "shortcuts.navigation.next_email" },
-    { key: "k / ↑", description: "shortcuts.navigation.previous_email" },
-    { key: "Enter / o", description: "shortcuts.navigation.open_email" },
-    { key: "Esc", description: "shortcuts.navigation.close_email" },
-    { key: "n", description: "shortcuts.navigation.next_unread" },
-    { key: "g → i / s / t / d / a", description: "shortcuts.navigation.go_to_folder", layout: "mountain-view" },
-  ],
-  actions: [
-    { key: "r", description: "shortcuts.actions.reply" },
-    { key: "R / a", description: "shortcuts.actions.reply_all" },
-    { key: "f", description: "shortcuts.actions.forward" },
-    { key: "s", description: "shortcuts.actions.star" },
-    { key: "e", description: "shortcuts.actions.archive", feature: "archiveActionEnabled" },
-    { key: "# / Del", description: "shortcuts.actions.delete" },
-    { key: "u", description: "shortcuts.actions.mark_unread" },
-    { key: "Shift + I", description: "shortcuts.actions.mark_read" },
-    { key: "!", description: "shortcuts.actions.toggle_spam" },
-  ],
-  global: [
-    { key: "c", description: "shortcuts.global.compose" },
-    { key: "/", description: "shortcuts.global.search" },
-    { key: "Ctrl/⌘ + K", description: "shortcuts.global.global_search", shell: "pro" },
-    { key: "Ctrl/⌘ + K", description: "command_palette.open", shell: "standard" },
-    { key: "?", description: "shortcuts.global.help" },
-    { key: "Shift + G", description: "shortcuts.global.refresh" },
-    { key: "Ctrl + A", description: "shortcuts.global.select_all" },
-    { key: "Shift + ↓ / ↑", description: "shortcuts.global.extend_selection" },
-  ],
-  threads: [
-    { key: "x", description: "shortcuts.threads.expand_collapse", layout: "default" },
-    { key: "x", description: "shortcuts.threads.select_mountain_view", layout: "mountain-view" },
-  ],
-  composer: [
-    { key: "Ctrl/Cmd + Enter", description: "shortcuts.composer.send" },
-    { key: "Ctrl/Cmd + Shift + Enter", description: "shortcuts.composer.schedule_send" },
-    { key: "t", description: "shortcuts.composer.template_picker" },
-  ],
-} as const;
+// The help modal's rows live per app in lib/keyboard-shortcuts; Mail's are
+// re-exported here under their old names.
+export type { ShortcutEntry } from "@/lib/keyboard-shortcuts";
+export { MAIL_SHORTCUTS as KEYBOARD_SHORTCUTS } from "@/lib/keyboard-shortcuts";

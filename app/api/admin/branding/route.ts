@@ -2,30 +2,30 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminAuth, getClientIP } from '@/lib/admin/session';
 import { auditLog } from '@/lib/admin/audit';
 import { configManager } from '@/lib/admin/config-manager';
-import { getConfigDir, assertWritable } from '@/lib/admin/paths';
+import { assertWritable } from '@/lib/admin/paths';
 import {
+  normalizeHost,
   parseDomainBranding,
   type DomainBrandingEntry,
   type BrandingOverrideKey,
 } from '@/lib/admin/domain-branding';
-import { logger } from '@/lib/logger';
-import { writeFile, unlink, mkdir, readdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import path from 'node:path';
 import { configReadOnlyResponse } from '@/lib/admin/config-read-only-response';
+import {
+  MAX_BRANDING_FILE_SIZE,
+  brandingExtension,
+  brandingFileName,
+  brandingFileRefusal,
+  deleteBrandingAssets,
+  isSlotAsset,
+  storeBrandingAsset,
+} from '@/lib/admin/branding-upload';
+import { announceChange } from '@/lib/shared-store/changes';
+import { internalServerError } from '@/lib/api/responses';
+import { readJsonBody } from '@/lib/api/json-body';
 
-function getBrandingDir(): string {
-  return path.join(getConfigDir(), 'branding');
-}
-const MAX_FILE_SIZE = 2 * 1024 * 1024; // 2 MB
-const ALLOWED_MIME_TYPES = new Set([
-  'image/svg+xml',
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'image/x-icon',
-  'image/vnd.microsoft.icon',
-]);
+// The login background is a photo more often than not.
+const MAX_BACKGROUND_SIZE = 5 * 1024 * 1024; // 5 MB
+const BACKGROUND_SLOTS = new Set<string>(['loginBackgroundLightUrl', 'loginBackgroundDarkUrl']);
 
 type UploadSlot = BrandingOverrideKey;
 
@@ -33,46 +33,29 @@ type UploadSlot = BrandingOverrideKey;
 const VALID_SLOTS = new Set<UploadSlot>([
   'faviconUrl',
   'pwaIconUrl',
+  'notificationBadgeUrl',
   'appLogoLightUrl',
   'appLogoDarkUrl',
   'loginLogoLightUrl',
   'loginLogoDarkUrl',
+  'loginBackgroundLightUrl',
+  'loginBackgroundDarkUrl',
   'pwaScreenshotMobileUrl',
   'pwaScreenshotDesktopUrl',
 ]);
-
-const EXT_BY_MIME: Record<string, string> = {
-  'image/svg+xml': '.svg',
-  'image/png': '.png',
-  'image/jpeg': '.jpg',
-  'image/webp': '.webp',
-  'image/x-icon': '.ico',
-  'image/vnd.microsoft.icon': '.ico',
-};
-
-const POSSIBLE_EXTS = ['.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico'];
 
 // Exact hostnames only (no wildcards): wildcards can't be uploaded against
 // because we'd need a real subdomain to serve the file from.
 const EXACT_HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
 
-function sanitizeFilename(name: string): string {
-  // Strip directory traversal, keep only safe chars
-  return path.basename(name).replace(/[^a-zA-Z0-9._-]/g, '_');
-}
-
-function normalizeHost(raw: string): string {
-  return raw.trim().toLowerCase().replace(/\.+$/, '');
-}
-
 /** Filename used to store a per-host uploaded asset. */
 function domainAssetName(host: string, slot: BrandingOverrideKey, ext: string): string {
-  return sanitizeFilename(`domain__${host}__${slot}${ext}`);
+  return brandingFileName(`domain__${host}__${slot}${ext}`);
 }
 
 /** True if the file belongs to the given host+slot (any extension). */
 function isDomainAssetFor(filename: string, host: string, slot: BrandingOverrideKey): boolean {
-  const prefix = sanitizeFilename(`domain__${host}__${slot}.`);
+  const prefix = brandingFileName(`domain__${host}__${slot}.`);
   return filename.startsWith(prefix);
 }
 
@@ -110,6 +93,11 @@ function clearDomainKeys(
     next[idx] = entry;
   }
   return next;
+}
+
+/** Whether `file` is the asset of `slot`: for `host` when given, else the global one. */
+function isAssetOf(file: string, slot: BrandingOverrideKey, host: string): boolean {
+  return host ? isDomainAssetFor(file, host, slot) : isSlotAsset(file, slot);
 }
 
 /**
@@ -151,55 +139,26 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (file.size > MAX_FILE_SIZE) {
-      return NextResponse.json({ error: 'File too large (max 2 MB)' }, { status: 400 });
-    }
+    const refused = brandingFileRefusal(file, BACKGROUND_SLOTS.has(slot) ? MAX_BACKGROUND_SIZE : MAX_BRANDING_FILE_SIZE);
+    if (refused) return refused;
 
-    if (!ALLOWED_MIME_TYPES.has(file.type)) {
-      return NextResponse.json(
-        { error: `Unsupported file type: ${file.type}. Allowed: SVG, PNG, JPEG, WebP, ICO` },
-        { status: 400 },
-      );
-    }
-
-    const ext = EXT_BY_MIME[file.type] ?? '.png';
+    const ext = brandingExtension(file.type);
     const safeName = host
       ? domainAssetName(host, slot as BrandingOverrideKey, ext)
-      : sanitizeFilename(`${slot}${ext}`);
-    const filePath = path.join(getBrandingDir(), safeName);
-
-    if (!existsSync(getBrandingDir())) {
-      await mkdir(getBrandingDir(), { recursive: true });
-    }
-
-    // Strip any prior asset for the same slot but a different extension so
-    // the directory doesn't accumulate orphan files on re-upload.
-    const dir = getBrandingDir();
-    const allFiles = await readdir(dir).catch(() => [] as string[]);
-    for (const f of allFiles) {
-      if (f === safeName) continue;
-      const isSame = host
-        ? isDomainAssetFor(f, host, slot as BrandingOverrideKey)
-        : POSSIBLE_EXTS.some(e => f === `${slot}${e}`);
-      if (isSame) {
-        try { await unlink(path.join(dir, f)); } catch { /* ignore */ }
-      }
-    }
-
-    const buffer = Buffer.from(await file.arrayBuffer());
-    await writeFile(filePath, buffer);
-
-    const servedUrl = `/api/admin/branding/${safeName}`;
+      : brandingFileName(`${slot}${ext}`);
+    const servedUrl = await storeBrandingAsset(safeName, file, (f) => isAssetOf(f, slot as BrandingOverrideKey, host));
     await configManager.ensureLoaded();
 
     if (host) {
-      const current = parseDomainBranding(configManager.get<unknown>('domainBranding', []));
-      const next = mergeDomainEntry(current, host, { [slot]: servedUrl });
-      await configManager.setAdminConfig({ domainBranding: next });
+      // Built on the stored list, so a save of another domain at the same
+      // time (here or on another instance) stays.
+      await configManager.updateAdminConfig<unknown>('domainBranding', (current) =>
+        mergeDomainEntry(parseDomainBranding(current), host, { [slot]: servedUrl }), []);
     } else {
       await configManager.setAdminConfig({ [slot]: servedUrl });
     }
 
+    await announceChange('branding');
     await auditLog('branding_upload', {
       slot,
       host: host || undefined,
@@ -212,8 +171,7 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     const readOnly = configReadOnlyResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Branding upload error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Branding upload error', error);
   }
 }
 
@@ -235,7 +193,7 @@ export async function DELETE(request: NextRequest) {
     assertWritable('change branding');
 
     const ip = getClientIP(request);
-    const body = await request.json().catch(() => ({})) as { slot?: string; host?: string };
+    const body = ((await readJsonBody(request)) ?? {}) as { slot?: string; host?: string };
     const slot = body.slot;
     const rawHost = body.host ?? '';
 
@@ -248,41 +206,23 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: `Invalid host: ${rawHost}` }, { status: 400 });
     }
 
-    const dir = getBrandingDir();
-    let removed = false;
-    if (host) {
-      const allFiles = await readdir(dir).catch(() => [] as string[]);
-      for (const f of allFiles) {
-        if (isDomainAssetFor(f, host, slot as BrandingOverrideKey)) {
-          try { await unlink(path.join(dir, f)); removed = true; } catch { /* ignore */ }
-        }
-      }
-    } else {
-      for (const ext of POSSIBLE_EXTS) {
-        const filePath = path.join(dir, `${slot}${ext}`);
-        if (existsSync(filePath)) {
-          await unlink(filePath);
-          removed = true;
-        }
-      }
-    }
+    const removed = await deleteBrandingAssets((f) => isAssetOf(f, slot as BrandingOverrideKey, host));
 
     await configManager.ensureLoaded();
     if (host) {
-      const current = parseDomainBranding(configManager.get<unknown>('domainBranding', []));
-      const next = clearDomainKeys(current, host, [slot as BrandingOverrideKey]);
-      await configManager.setAdminConfig({ domainBranding: next });
+      await configManager.updateAdminConfig<unknown>('domainBranding', (current) =>
+        clearDomainKeys(parseDomainBranding(current), host, [slot as BrandingOverrideKey]), []);
     } else {
       await configManager.removeAdminOverride(slot);
     }
 
+    await announceChange('branding');
     await auditLog('branding_delete', { slot, host: host || undefined, fileRemoved: removed }, ip);
 
     return NextResponse.json({ success: true });
   } catch (error) {
     const readOnly = configReadOnlyResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Branding delete error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Branding delete error', error);
   }
 }

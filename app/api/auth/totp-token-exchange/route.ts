@@ -1,25 +1,40 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { logger } from '@/lib/logger';
-import { refreshTokenCookieName, refreshTokenServerCookieName } from '@/lib/oauth/tokens';
-import { getCookieOptions } from '@/lib/oauth/cookie-config';
+import { getPasswordLoginScope, refreshTokenCookieName, refreshTokenServerCookieName } from '@/lib/oauth/tokens';
+import { getCookieOptions, getSignInCookieOptions } from '@/lib/oauth/cookie-config';
 import { readFileEnv } from '@/lib/read-file-env';
 import { configManager } from '@/lib/admin/config-manager';
+import { passwordSignInDisabled } from '@/lib/auth/password-sign-in';
 import { isPublicHttpUrl } from '@/lib/security/url-guard';
 import { recordLogin } from '@/lib/telemetry/login-tracker';
-import { parseJmapServers, findServerByUrl, findServerById } from '@/lib/admin/jmap-servers';
-import { MAX_ACCOUNT_SLOTS } from '@/lib/account-utils';
+import { findServerByUrl, findServerById, resolveTrustedJmapUrl } from '@/lib/admin/jmap-servers';
 import { DEFAULT_CLIENT_ID } from '@/lib/oauth/token-exchange';
 import { rejectCrossOriginRequest } from '@/lib/security/same-origin';
+import { rejectNonJsonBody } from '@/app/api/auth/json-request';
 import { stalwartPasswordLogin } from '@/lib/auth/stalwart-password-login';
 import { loginClientAddress } from '@/lib/auth/client-address';
 import { LOGIN_BUDGET_RETRY_AFTER_SECONDS, reserveLoginAttempt } from '@/lib/auth/verify-budget';
+import { isStoreUnavailable, storeUnavailableResponse } from '@/lib/auth/store-unavailable';
+import { writeSignInStamp } from '@/lib/auth/session-age';
+import { hasSessionSecret } from '@/lib/auth/session-secret';
+import { IS_DESKTOP_BUILD } from '@/lib/desktop/flag';
+import { isDesktopTrustedServer } from '@/lib/desktop/trusted-servers';
+import { devicePolicyServerRefusal } from '@/lib/desktop/server-policy';
+import { stalwartDefaultClientId } from '@/lib/auth/stalwart-password-login';
+import { writeCustomUpstream } from '@/lib/oauth/custom-upstream';
+import { accountSlotFromBody } from '@/lib/stalwart/credentials';
+import { withoutTrailingSlashes } from '@/lib/http-url';
+import { configuredJmapServerUrl, configuredJmapServers } from '@/lib/stalwart/upstream';
+import { internalServerError, invalidJsonBody } from '@/lib/api/responses';
+import { readJsonBody } from '@/lib/api/json-body';
+import { checkExtraAccountSignIn } from '@/lib/auth/extra-account';
 
 /**
  * Exchange a password + (optional) TOTP code for OAuth tokens.
  *
- * Stalwart 0.16+ rejects TOTP over HTTP Basic, so a TOTP login goes through
- * its structured login endpoint instead (see stalwartPasswordLogin). This
+ * Stalwart rejects TOTP over HTTP Basic, so a TOTP login goes through its
+ * structured login endpoint instead (see stalwartPasswordLogin). This
  * route drives that flow server-side (avoiding browser CORS against the mail
  * server, same as OAuth discovery) and keeps the refresh token in the slot's
  * httpOnly cookie.
@@ -38,17 +53,20 @@ async function attemptLogin(
   serverId: string | null,
   upstreamTrusted: boolean,
   clientIp: string,
+  rememberMe: boolean,
+  typedServer: boolean,
+  extraHeaders: Record<string, string>,
 ): Promise<NextResponse> {
   const base = upstreamUrl.replace(/\/+$/, '');
 
   // Per-server OAuth credentials override the global ones when the requested
   // server entry has its own oauth block configured.
-  const serverList = parseJmapServers(configManager.get<unknown>('jmapServers', []));
+  const serverList = configuredJmapServers();
   const entry = findServerById(serverList, serverId);
-  const clientId = entry?.oauth?.clientId
+  const configuredClientId = entry?.oauth?.clientId
     || configManager.get<string>('oauthClientId', '')
-    || process.env.OAUTH_CLIENT_ID
-    || DEFAULT_CLIENT_ID;
+    || process.env.OAUTH_CLIENT_ID;
+  const clientId = configuredClientId || DEFAULT_CLIENT_ID;
   const clientSecret = entry?.oauth?.clientSecret
     || configManager.get<string>('oauthClientSecret', '')
     || process.env.OAUTH_CLIENT_SECRET
@@ -57,7 +75,7 @@ async function attemptLogin(
 
   // Wrong passwords tried from here count against this server's address
   // upstream, so each client gets a failure budget (lib/auth/verify-budget.ts).
-  const refund = reserveLoginAttempt(clientIp);
+  const refund = await reserveLoginAttempt(clientIp);
   if (!refund) {
     return NextResponse.json(
       { error: 'too_many_attempts' },
@@ -74,11 +92,15 @@ async function attemptLogin(
     redirectUri,
     trusted: upstreamTrusted,
     clientIp,
+    // Stalwart 1.0 knows no client by the default name.
+    registerUnknownClient: !configuredClientId,
+    scope: configuredClientId ? getPasswordLoginScope() : undefined,
+    extraHeaders,
   });
   // Only a rejected password spends the budget. `totp_required` means the
   // password was right and the code is still missing, which every TOTP login
   // goes through once; outages say nothing about the password.
-  if (result.ok || result.error !== 'invalid_credentials') refund();
+  if (result.ok || result.error !== 'invalid_credentials') await refund();
 
   if (!result.ok) {
     switch (result.error) {
@@ -88,6 +110,8 @@ async function attemptLogin(
         return NextResponse.json({ error: 'login_endpoint_missing', detail: result.detail }, { status: 404 });
       case 'login_rejected':
         return NextResponse.json({ error: 'login_failed', detail: result.detail }, { status: 502 });
+      case 'server_too_old':
+        return NextResponse.json({ error: 'server_too_old' }, { status: 409 });
       case 'invalid_server_url':
         return NextResponse.json({ error: 'invalid_server_url' }, { status: 400 });
       case 'login_unreachable':
@@ -103,16 +127,25 @@ async function attemptLogin(
           result.detail !== undefined ? { error: 'token_exchange_failed', detail: result.detail } : { error: 'token_exchange_failed' },
           { status: 502 },
         );
+      default:
+        // A failure without its own answer is still one: never the success path below.
+        return NextResponse.json({ error: 'login_failed' }, { status: 502 });
     }
   }
 
   logger.info('TOTP login succeeded');
   void recordLogin(username, base);
-  return await storeAndRespond(result.tokens, slot, serverId);
-}
-
-function trimUrl(url: string): string {
-  return url.replace(/\/+$/, '');
+  // A server the user typed (and every server of the desktop app) is in no
+  // configured list, so the refresh has to be told where this token belongs
+  // and which client it was issued to (lib/oauth/custom-upstream.ts). That
+  // record is sealed: without a session secret the refresh token isn't kept,
+  // or its renewal would go to the configured server.
+  const typed = (IS_DESKTOP_BUILD && !serverId) || typedServer;
+  const tokens = typed && !hasSessionSecret() ? { ...result.tokens, refresh_token: undefined } : result.tokens;
+  const upstream = typed && tokens.refresh_token
+    ? { serverUrl: base, clientId: await stalwartDefaultClientId(base, clientId, upstreamTrusted) }
+    : null;
+  return await storeAndRespond(tokens, slot, serverId, rememberMe, upstream);
 }
 
 export async function POST(request: NextRequest) {
@@ -120,43 +153,63 @@ export async function POST(request: NextRequest) {
   // so a cross-site top-level POST would otherwise reach this handler.
   const crossOrigin = rejectCrossOriginRequest(request);
   if (crossOrigin) return crossOrigin;
+  const notJson = rejectNonJsonBody(request);
+  if (notJson) return notJson;
   try {
-    const { serverUrl, username, password, totp, slot: bodySlot, server_id: bodyServerId, redirectUri: bodyRedirectUri } =
-      await request.json();
+    // A password login that skips the identity provider: none under
+    // OAUTH_ONLY (GHSA-pgpj-r2xr-985r).
+    await configManager.ensureLoaded();
+    if (passwordSignInDisabled()) {
+      return NextResponse.json({ error: 'password_login_disabled' }, { status: 403 });
+    }
+
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { serverUrl, username, password, totp, slot: bodySlot, server_id: bodyServerId, redirectUri: bodyRedirectUri, rememberMe } = json;
 
     if (!serverUrl || !username || !password) {
       return NextResponse.json({ error: 'Missing required parameters' }, { status: 400 });
     }
 
-    const slot = typeof bodySlot === 'number' && bodySlot >= 0 && bodySlot < MAX_ACCOUNT_SLOTS ? bodySlot : 0;
+    const slot = accountSlotFromBody(bodySlot) ?? 0;
     const requestedServerId = typeof bodyServerId === 'string' && bodyServerId ? bodyServerId : null;
     const totpCode = typeof totp === 'string' && totp ? totp : undefined;
 
     // Pin the upstream URL to a configured JMAP server. The list of allowed
     // servers is `jmapServerUrl` plus any entry from `jmapServers`. Only when
-    // no server is configured (and the deployment explicitly allows custom
-    // JMAP endpoints) do we fall back to the user-supplied URL - and even then
-    // it must resolve to a public address.
-    await configManager.ensureLoaded();
-    const configuredServerUrl =
-      configManager.get<string>('jmapServerUrl', '') ||
-      process.env.JMAP_SERVER_URL ||
-      process.env.NEXT_PUBLIC_JMAP_SERVER_URL ||
-      '';
+    // the user named none of them (and the deployment explicitly allows custom
+    // JMAP endpoints) do we use the user-supplied URL - and even then it must
+    // resolve to a public address. Their password belongs to that server, and
+    // the browser goes on to use the token there.
+    // Unlike pinUpstreamJmapUrl (lib/stalwart/upstream.ts), which the session
+    // and context routes use: an entry picked by id wins, and a URL that
+    // matches nothing signs in at the main server while custom endpoints are
+    // off, instead of being refused.
+    const configuredServerUrl = configuredJmapServerUrl();
     const allowCustomEndpoint = configManager.get<boolean>('allowCustomJmapEndpoint', false);
-    const serverList = parseJmapServers(configManager.get<unknown>('jmapServers', []));
+    const serverList = configuredJmapServers();
 
     let upstreamUrl: string;
+    const refusedByDevice = devicePolicyServerRefusal(serverUrl);
+    if (refusedByDevice) return refusedByDevice;
+
     let upstreamTrusted = true;
+    // A server the user typed rather than one configured here.
+    let typedServer = false;
     let resolvedServerId: string | null = null;
     const requestedEntry = findServerById(serverList, requestedServerId);
     const matchedEntry = requestedEntry || findServerByUrl(serverList, serverUrl);
+    const customRequested = allowCustomEndpoint && !resolveTrustedJmapUrl(serverUrl, configuredServerUrl, serverList);
 
     if (matchedEntry) {
       upstreamUrl = matchedEntry.url;
       resolvedServerId = matchedEntry.id;
-    } else if (configuredServerUrl) {
+    } else if (configuredServerUrl && !customRequested) {
       upstreamUrl = configuredServerUrl;
+    // Spelled out as in lib/admin/jmap-servers.ts, so other builds don't hold it.
+    } else if (process.env.NEXT_PUBLIC_BULWARK_DESKTOP === '1' && isDesktopTrustedServer(serverUrl)) {
+      upstreamUrl = serverUrl;
+      typedServer = true;
     } else if (allowCustomEndpoint) {
       if (!(await isPublicHttpUrl(serverUrl))) {
         logger.warn('TOTP login: rejected non-public server URL');
@@ -164,9 +217,15 @@ export async function POST(request: NextRequest) {
       }
       upstreamUrl = serverUrl;
       upstreamTrusted = false;
+      typedServer = true;
     } else {
       return NextResponse.json({ error: 'jmap_server_not_configured' }, { status: 500 });
     }
+
+    // Only as an extra account: needs a sign-in to another server here, and
+    // the password check carries the login grant (#1687).
+    const extraAccount = await checkExtraAccountSignIn(upstreamUrl, username, { withGrant: true });
+    if (!extraAccount.ok) return extraAccount.response;
 
     // The redirect URI must be identical in the login and token-exchange steps,
     // and (when require_client_registration is on) registered for the client.
@@ -175,7 +234,7 @@ export async function POST(request: NextRequest) {
     const redirectUri =
       typeof bodyRedirectUri === 'string' && /^https?:\/\//.test(bodyRedirectUri)
         ? bodyRedirectUri
-        : trimUrl(upstreamUrl);
+        : withoutTrailingSlashes(upstreamUrl);
 
     return await attemptLogin(
       upstreamUrl,
@@ -186,11 +245,16 @@ export async function POST(request: NextRequest) {
       slot,
       resolvedServerId,
       upstreamTrusted,
-      loginClientAddress(request),
+      loginClientAddress(request, upstreamUrl),
+      // Clients from before the flag remembered every sign-in.
+      rememberMe !== false,
+      typedServer,
+      extraAccount.headers,
     );
   } catch (error) {
-    logger.error('TOTP login error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    // The sign-in limit can't be counted without the shared store: refused.
+    if (isStoreUnavailable(error)) return storeUnavailableResponse();
+    return internalServerError('TOTP login error', error);
   }
 }
 
@@ -198,11 +262,24 @@ async function storeAndRespond(
   tokens: { access_token: string; expires_in?: number; refresh_token?: string },
   slot: number,
   serverId: string | null,
+  rememberMe: boolean,
+  upstream: { serverUrl: string; clientId: string } | null,
 ): Promise<NextResponse> {
   const cookieStore = await cookies();
+  // A sign-in: the maximum session length counts from here (lib/auth/session-age.ts).
+  const signedInAt = Date.now();
   if (tokens.refresh_token) {
     const cookieName = refreshTokenCookieName(slot);
-    cookieStore.set(cookieName, tokens.refresh_token, getCookieOptions());
+    // Without "Remember me" the sign-in ends with the browser session.
+    const options = getSignInCookieOptions(rememberMe);
+    cookieStore.set(cookieName, tokens.refresh_token, options);
+    // The token is renewed and revoked only at the server that issued it.
+    writeSignInStamp(cookieStore, slot, {
+      signedInAt,
+      refreshToken: tokens.refresh_token,
+      serverId,
+      ...(upstream ? { customServer: upstream.serverUrl } : {}),
+    }, options);
   }
   const serverCookieName = refreshTokenServerCookieName(slot);
   if (serverId) {
@@ -210,10 +287,12 @@ async function storeAndRespond(
   } else {
     cookieStore.delete(serverCookieName);
   }
+  if (upstream && tokens.refresh_token) writeCustomUpstream(cookieStore, slot, upstream, rememberMe);
 
   return NextResponse.json({
     access_token: tokens.access_token,
     expires_in: tokens.expires_in || 3600,
     has_refresh_token: !!tokens.refresh_token,
+    signed_in_at: signedInAt,
   });
 }

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminAuth, getClientIP } from '@/lib/admin/session';
 import { auditLog } from '@/lib/admin/audit';
-import { logger } from '@/lib/logger';
+import { storeUnavailableResponse } from '@/lib/admin/store-unavailable-response';
 import {
   getPlugin,
   getPluginRegistry,
@@ -12,10 +12,15 @@ import {
 import { listDevPlugins } from '@/lib/admin/plugin-dev';
 import { invalidateFrameOriginsCache } from '@/lib/admin/csp-frame-origins';
 import { cleanUpDeletedPlugin } from '@/lib/admin/extension-cleanup';
-import { listHistory } from '@/lib/admin/extension-history';
+import { sealPluginSecrets } from '@/lib/admin/plugin-config';
+import { keptVersions, listHistory } from '@/lib/admin/extension-history';
 import { ExtensionPackageError, readPluginPackage, suspiciousCode } from '@/lib/extension-package';
 import { MAX_PLUGIN_SIZE } from '@/lib/plugin-types';
 import { configReadOnlyResponse } from '@/lib/admin/config-read-only-response';
+import { pluginSigningErrorResponse } from '@/lib/admin/plugin-signing-response';
+import { devicePolicyPluginRefusal } from '@/lib/desktop/server-policy';
+import { readJsonBody } from '@/lib/api/json-body';
+import { internalServerError, invalidJsonBody } from '@/lib/api/responses';
 
 /**
  * GET /api/admin/plugins - List all admin-managed plugins
@@ -33,22 +38,22 @@ export async function GET(request: NextRequest) {
     // Dev plugins win on id collision so admins see what users actually load.
     const devIds = new Set(devEntries.map(e => e.plugin.id));
     const merged = [
-      ...devEntries.map(e => ({ ...e.plugin, dev: true as const, previousVersions: [] as string[] })),
+      ...devEntries.map(e => ({ ...e.plugin, dev: true as const, ...keptVersions([]) })),
       ...(await Promise.all(registry.plugins
         .filter(p => !devIds.has(p.id))
         .map(async p => ({
           ...p,
           dev: false as const,
-          // Versions this server still has a copy of (lib/admin/extension-history.ts).
-          previousVersions: (await listHistory('plugin', p.id).catch(() => [])).map(h => h.version),
+          ...keptVersions(await listHistory('plugin', p.id).catch(() => [])),
         })))),
     ];
     return NextResponse.json(merged, {
       headers: { 'Cache-Control': 'no-store' },
     });
   } catch (error) {
-    logger.error('Plugin list error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    const unavailable = storeUnavailableResponse(error);
+    if (unavailable) return unavailable;
+    return internalServerError('Plugin list error', error);
   }
 }
 
@@ -85,6 +90,9 @@ export async function POST(request: NextRequest) {
     }
     const { manifest, code } = pkg;
 
+    const refused = devicePolicyPluginRefusal(manifest.id);
+    if (refused) return refused;
+
     // Admin uploads reach every user, so the patterns a user upload only
     // warns about are refused here.
     const suspicious = suspiciousCode(code);
@@ -111,6 +119,7 @@ export async function POST(request: NextRequest) {
       entrypoint: manifest.entrypoint,
       enabled: existing?.enabled ?? true,
       ...(existing?.forceEnabled !== undefined ? { forceEnabled: existing.forceEnabled } : {}),
+      ...(existing?.defaultOff ? { defaultOff: true } : {}),
       ...(manifest.configSchema ? { configSchema: manifest.configSchema } : {}),
       ...(manifest.settingsSchema ? { settingsSchema: manifest.settingsSchema } : {}),
       ...(manifest.locales ? { locales: manifest.locales } : {}),
@@ -126,6 +135,9 @@ export async function POST(request: NextRequest) {
     const declaredHttpOrigins = plugin.httpOrigins ?? [];
     const declaredApiPostPaths = plugin.apiPostPaths ?? [];
 
+    // What is stored keeps its standing through the save: a secret stays one whatever
+    // the uploaded version declares for its key, and a first install starts clean.
+    await sealPluginSecrets(plugin.id, existing);
     await savePlugin(plugin, code);
     invalidateFrameOriginsCache();
     await auditLog('plugin.install', { id: plugin.id, name: plugin.name, version: plugin.version, frameOrigins: declaredFrameOrigins, httpOrigins: declaredHttpOrigins, apiPostPaths: declaredApiPostPaths }, ip);
@@ -134,14 +146,17 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     const readOnly = configReadOnlyResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Plugin install error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    const unsigned = pluginSigningErrorResponse(error);
+    if (unsigned) return unsigned;
+    return internalServerError('Plugin install error', error);
   }
 }
 
 /**
  * PATCH /api/admin/plugins - Update plugin metadata (enable/disable)
- * Body: { id: string, enabled: boolean }
+ * Body: { id: string, enabled?: boolean, forceEnabled?: boolean, defaultOff?: boolean }
+ * `defaultOff` decides what users get while they haven't chosen: off when
+ * true, on otherwise. `forceEnabled` keeps it on for everyone.
  */
 export async function PATCH(request: NextRequest) {
   try {
@@ -149,18 +164,27 @@ export async function PATCH(request: NextRequest) {
     if ('error' in result) return result.error;
 
     const ip = getClientIP(request);
-    const { id, enabled, forceEnabled } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { id, enabled, forceEnabled, defaultOff } = json;
 
     if (!id || typeof id !== 'string') {
       return NextResponse.json({ error: 'Missing plugin id' }, { status: 400 });
     }
-    if (typeof enabled !== 'boolean' && typeof forceEnabled !== 'boolean') {
-      return NextResponse.json({ error: 'enabled or forceEnabled must be a boolean' }, { status: 400 });
+    if (typeof enabled !== 'boolean' && typeof forceEnabled !== 'boolean' && typeof defaultOff !== 'boolean') {
+      return NextResponse.json({ error: 'enabled, forceEnabled or defaultOff must be a boolean' }, { status: 400 });
     }
 
-    const updates: { enabled?: boolean; forceEnabled?: boolean } = {};
+    // Turning one off stays possible: the policy only stops what would run.
+    if (enabled === true || forceEnabled === true) {
+      const refused = devicePolicyPluginRefusal(id);
+      if (refused) return refused;
+    }
+
+    const updates: { enabled?: boolean; forceEnabled?: boolean; defaultOff?: boolean } = {};
     if (typeof enabled === 'boolean') updates.enabled = enabled;
     if (typeof forceEnabled === 'boolean') updates.forceEnabled = forceEnabled;
+    if (typeof defaultOff === 'boolean') updates.defaultOff = defaultOff;
 
     const { updatePluginMeta } = await import('@/lib/admin/plugin-registry');
     let updated = await updatePluginMeta(id, updates);
@@ -187,8 +211,7 @@ export async function PATCH(request: NextRequest) {
   } catch (error) {
     const readOnly = configReadOnlyResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Plugin update error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Plugin update error', error);
   }
 }
 
@@ -202,7 +225,9 @@ export async function DELETE(request: NextRequest) {
     if ('error' in result) return result.error;
 
     const ip = getClientIP(request);
-    const { id } = await request.json();
+    const json = await readJsonBody(request);
+    if (json == null) return invalidJsonBody();
+    const { id } = json;
 
     if (!id || typeof id !== 'string') {
       return NextResponse.json({ error: 'Missing plugin id' }, { status: 400 });
@@ -220,7 +245,6 @@ export async function DELETE(request: NextRequest) {
   } catch (error) {
     const readOnly = configReadOnlyResponse(error);
     if (readOnly) return readOnly;
-    logger.error('Plugin delete error', { error: error instanceof Error ? error.message : 'Unknown error' });
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    return internalServerError('Plugin delete error', error);
   }
 }

@@ -1,5 +1,5 @@
 import type { Email, ThreadGroup } from "./jmap/types";
-import { compareEmails, type HeldKeywords, type SortLevel } from "./message-list-order";
+import { compareEmails, hasTextLevels, type HeldKeywords, type SortLevel } from "./message-list-order";
 
 /**
  * Client-side identity of a thread.
@@ -65,12 +65,12 @@ export function groupEmailsByThread(
     return [];
   }
 
-  // Group by the account-scoped thread key (or by message id when threading
-  // is disabled): bare thread ids collide across accounts in aggregate views.
+  // Group by the account-scoped thread key (or message key when threading is
+  // disabled): bare ids collide across accounts in aggregate views.
   const threadMap = new Map<string, Email[]>();
 
   for (const email of emails) {
-    const key = disableThreading ? email.id : threadKeyFor(email);
+    const key = disableThreading ? emailKeyFor(email) : threadKeyFor(email);
     if (!threadMap.has(key)) {
       threadMap.set(key, []);
     }
@@ -120,6 +120,43 @@ export function groupEmailsByThread(
 }
 
 /**
+ * The messages a conversation row stands for, given one of them: every
+ * message of its conversation the list holds. A message the list doesn't
+ * hold stands alone.
+ */
+export function conversationInList(email: Email, listEmails: Email[]): Email[] {
+  if (!email.threadId) return [email];
+  const key = emailKeyFor(email);
+  const threadKey = threadKeyFor(email);
+  const members = listEmails.filter((e) => e.threadId && threadKeyFor(e) === threadKey);
+  return members.some((e) => emailKeyFor(e) === key) ? members : [email];
+}
+
+/**
+ * A conversation's messages without those deleted to Trash, so a message
+ * deleted on its own stays out of its conversation (#2124). Read from Trash
+ * (`open` is there) the conversation shows them all.
+ */
+export function withoutTrashed<T extends Pick<Email, 'id' | 'mailboxIds'>>(emails: T[], open: Pick<Email, 'id' | 'mailboxIds'>, trashIds: ReadonlySet<string>): T[] {
+  const trashed = (email: Pick<Email, 'mailboxIds'>) => {
+    const ids = Object.keys(email.mailboxIds ?? {}).filter((id) => email.mailboxIds![id]);
+    return ids.length > 0 && ids.every((id) => trashIds.has(id));
+  };
+  if (trashIds.size === 0 || trashed(open)) return emails;
+  return emails.filter((e) => e.id === open.id || !trashed(e));
+}
+
+/**
+ * The messages a star click changes. A conversation row is starred while any
+ * of its messages is, so its star takes the star off every starred one;
+ * otherwise it stars `email`, the newest (#1985).
+ */
+export function starToggleTargets(email: Email, conversation?: Email[]): Email[] {
+  const starred = (conversation ?? []).filter((e) => e.keywords?.$flagged === true);
+  return starred.length > 0 ? starred : [email];
+}
+
+/**
  * Sorts thread groups to mirror the order the email list was fetched in.
  * Threads containing a pinned email ($pinned keyword) stay on top, mirroring
  * the server-side pinned-first sort of the email list. Below that, each thread
@@ -127,9 +164,26 @@ export function groupEmailsByThread(
  * (RFC 8621 §4.4.3 thread collapsing semantics) - with the default order that
  * is the latest email's receivedAt date, newest first. `held` emails sort by
  * the keywords they had when their conversation was opened.
+ *
+ * A sender or subject order the list keeps as the server collated it
+ * (`keepServerTextOrder`, Stalwart 1.0; see `hasTextLevels`) is not re-sorted.
+ * The groups arrive in fetched order - groupEmailsByThread keeps the order in
+ * which each thread first appears - so each thread already sits where its
+ * first-ranked email does, and only pinned threads move.
+ *
+ * The third argument is either the held keywords or an options object
+ * carrying them together with `keepServerTextOrder`.
  */
-export function sortThreadGroups(groups: ThreadGroup[], order: SortLevel[] = [], held?: HeldKeywords): ThreadGroup[] {
-  const compare = compareEmails(order, { held });
+export function sortThreadGroups(
+  groups: ThreadGroup[],
+  order: SortLevel[] = [],
+  heldOrOpts?: HeldKeywords | { keepServerTextOrder?: boolean; held?: HeldKeywords },
+): ThreadGroup[] {
+  const opts = heldOrOpts instanceof Map ? { held: heldOrOpts as HeldKeywords } : (heldOrOpts as { keepServerTextOrder?: boolean; held?: HeldKeywords } | undefined) ?? {};
+  if (opts.keepServerTextOrder && hasTextLevels(order)) {
+    return [...groups].sort((a, b) => (b.hasPinned ? 1 : 0) - (a.hasPinned ? 1 : 0));
+  }
+  const compare = compareEmails(order, { held: opts.held });
   const representative = new Map<ThreadGroup, Email>();
   for (const group of groups) {
     representative.set(
@@ -172,58 +226,6 @@ export function getThreadParticipants(emails: Email[], maxNames: number = 4): st
   return names;
 }
 
-/**
- * Merges newly fetched thread emails into an existing thread group.
- * Used when expanding a thread to show all emails (some may not have been in the original list).
- */
-export function mergeThreadEmails(
-  existingGroup: ThreadGroup,
-  fetchedEmails: Email[]
-): ThreadGroup {
-  // Create a map of existing emails by ID
-  const emailMap = new Map<string, Email>();
-
-  for (const email of existingGroup.emails) {
-    emailMap.set(email.id, email);
-  }
-
-  // Add fetched emails that aren't already in the group
-  for (const email of fetchedEmails) {
-    if (!emailMap.has(email.id)) {
-      emailMap.set(email.id, email);
-    }
-  }
-
-  // Convert back to array and sort
-  const mergedEmails = Array.from(emailMap.values()).sort(
-    (a, b) => new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime()
-  );
-
-  const latestEmail = mergedEmails[0];
-  const participantNames = getThreadParticipants(mergedEmails);
-  const hasUnread = mergedEmails.some(e => !e.keywords?.$seen);
-  const hasStarred = mergedEmails.some(e => e.keywords?.$flagged);
-  const hasPinned = mergedEmails.some(e => e.keywords?.['$pinned']);
-  const hasAttachment = mergedEmails.some(e => e.hasAttachment);
-  const hasAnswered = mergedEmails.some(e => e.keywords?.$answered);
-  const hasForwarded = mergedEmails.some(e => e.keywords?.$forwarded);
-
-  return {
-    threadId: existingGroup.threadId,
-    threadKey: existingGroup.threadKey,
-    emails: mergedEmails,
-    latestEmail,
-    participantNames,
-    hasUnread,
-    hasStarred,
-    hasPinned,
-    hasAttachment,
-    hasAnswered,
-    hasForwarded,
-    emailCount: mergedEmails.length,
-  };
-}
-
 /** Active prefix for new keyword tags written to JMAP */
 export const KEYWORD_PREFIX = "$label:";
 /** Legacy prefix still recognised when reading */
@@ -257,17 +259,6 @@ export function getEmailTagIds(keywords: Record<string, boolean> | undefined): s
 export function getEmailTagId(keywords: Record<string, boolean> | undefined): string | null {
   const tags = getEmailTagIds(keywords);
   return tags.length > 0 ? tags[0] : null;
-}
-
-/**
- * The first tag id found anywhere in a thread, if any.
- */
-export function getThreadTagId(emails: Email[]): string | null {
-  for (const email of emails) {
-    const color = getEmailTagId(email.keywords);
-    if (color) return color;
-  }
-  return null;
 }
 
 /**

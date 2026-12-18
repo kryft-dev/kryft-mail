@@ -2,7 +2,9 @@ import { Profiler } from 'react';
 import { act, render, screen } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ThreadListItem } from '../thread-list-item';
-import { useSettingsStore, DEFAULT_KEYWORDS } from '@/stores/settings-store';
+import { TagDisplayContext, type TagDisplay } from '@/hooks/use-tag-display';
+import { useSettingsStore } from '@/stores/settings-store';
+import { DEFAULT_KEYWORDS } from '@/stores/settings-keywords';
 import { useEmailStore } from '@/stores/email-store';
 import { useUIStore } from '@/stores/ui-store';
 import { groupEmailsByThread } from '@/lib/thread-utils';
@@ -17,11 +19,11 @@ vi.mock('@/hooks/use-email-drag', () => ({
 vi.mock('@/stores/auth-store', () => {
   const state = { identities: [], username: null };
   return {
-    useAuthStore: (selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state),
+    useAuthStore: Object.assign((selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state), { getState: () => state, subscribe: () => () => {} }),
   };
 });
 
-const accountState = { getAccountById: () => undefined };
+const accountState = { accounts: [], getAccountById: () => undefined };
 vi.mock('@/stores/account-store', () => ({
   useAccountStore: Object.assign(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -66,7 +68,7 @@ const conversation = () => [
 
 describe('ThreadListItem folder chip in search results (#1172)', () => {
   beforeEach(() => {
-    useUIStore.setState({ isMobile: false, isTablet: false, isDesktop: true });
+    useUIStore.setState({ isMobile: false, isCompact: false, isDesktop: true });
     useSettingsStore.setState({
       emailKeywords: [...DEFAULT_KEYWORDS],
       showPreview: false,
@@ -92,6 +94,14 @@ describe('ThreadListItem folder chip in search results (#1172)', () => {
       useEmailStore.setState({ searchQuery: 'invoice', searchMailboxId: '' });
       renderThread(emails());
       expect(screen.getByTitle('Archive')).toBeTruthy();
+    });
+
+    // Usability test 2026-11-04, mail-14: the chip said the server's "Sent Items".
+    it('names a folder with a role the way the sidebar does', () => {
+      useEmailStore.setState({ searchQuery: 'invoice', searchMailboxId: '' });
+      renderThread(emails().map((e) => ({ ...e, sourceFolder: 'Sent Items', sourceFolderRole: 'sent' })));
+      expect(screen.getByTitle('mailboxes.sent')).toBeTruthy();
+      expect(screen.queryByTitle('Sent Items')).toBeNull();
     });
 
     it('shows the folder when the search covers all folders', () => {
@@ -140,5 +150,51 @@ describe('ThreadListItem folder chip in search results (#1172)', () => {
       act(() => useEmailStore.setState({ searchQuery: 'invoice', searchMailboxId: '' }));
       expect(onRender).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('ThreadListItem sender line in a narrow list', () => {
+  const display: TagDisplay = { variant: 'badge', placement: 'sender', tight: true };
+  const tagged = (keywords: Record<string, boolean>) => [makeEmail({ keywords: { $seen: true, ...keywords } })];
+  const renderIn = (value: TagDisplay, emails: Email[]) => {
+    const [thread] = groupEmailsByThread(emails);
+    return render(
+      <TagDisplayContext.Provider value={value}>
+        <ThreadListItem thread={thread} isExpanded={false} onToggleExpand={noop} onEmailSelect={noop} />
+      </TagDisplayContext.Provider>,
+    );
+  };
+
+  beforeEach(() => {
+    useUIStore.setState({ isMobile: true, isCompact: false, isDesktop: false });
+    useSettingsStore.setState({ emailKeywords: [...DEFAULT_KEYWORDS], showPreview: false, mailLayout: 'split', interfaceLayout: 'default', showColorNames: false });
+    useEmailStore.setState({ selectedEmailKeys: new Set<string>(), selectedMailbox: 'inbox', isUnifiedView: false, selectedKeyword: null, searchQuery: '', searchFilters: { ...DEFAULT_SEARCH_FILTERS }, searchMailboxId: 'archive' });
+  });
+
+  const dots = (c: HTMLElement) => c.querySelectorAll('[data-tag-dot]').length;
+
+  it('names a single tag', () => {
+    const { container } = renderIn(display, tagged({ '$label:red': true }));
+    expect(dots(container)).toBe(0);
+  });
+
+  it('turns several tags into dots so the name keeps its room', () => {
+    const { container } = renderIn(display, tagged({ '$label:red': true, '$label:blue': true }));
+    expect(dots(container)).toBe(2);
+  });
+
+  it('names a tag in front of the subject when the folder chip fills the sender line', () => {
+    useEmailStore.setState({ searchQuery: 'invoice', searchMailboxId: '' });
+    const { container } = renderIn(display, tagged({ '$label:red': true }));
+    expect(dots(container)).toBe(0);
+    const tag = screen.getByText('Red');
+    const subjectLine = screen.getByText('Invoice').closest('div')!;
+    expect(subjectLine.contains(tag)).toBe(true);
+    expect(subjectLine.contains(screen.getByTitle('Archive'))).toBe(false);
+  });
+
+  it('keeps the names while the list has room', () => {
+    const { container } = renderIn({ ...display, tight: false }, tagged({ '$label:red': true, '$label:blue': true }));
+    expect(dots(container)).toBe(0);
   });
 });

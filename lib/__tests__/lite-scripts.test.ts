@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -42,11 +42,13 @@ import {
   inlineScriptHashes,
   installStalwartFetchShim,
   isReservedStalwartSegment,
+  LITE_REMOVED_PATHS,
   listZipEntries,
   makeBuildId,
   normalizeBasePath,
   parseBool,
   parseLiteTarget,
+  readNotFoundMessages,
   readZipEntry,
   resolveStalwartBoot,
   rewriteFlightForMount,
@@ -57,6 +59,7 @@ import {
   stalwartPrefixProblems,
   stalwartRewriteIndex,
   stalwartZipEntryProblems,
+  unexpectedEngineFiles,
   unexpectedApiStrings,
   withScriptHashCsp,
 } from '../../scripts/lite/lib.mjs';
@@ -194,6 +197,19 @@ describe('lite build helpers', () => {
     expect(withScriptHashCsp('<html><script>1</script></html>')).toMatch(/^<html><meta http-equiv="Content-Security-Policy"[^>]*><script>/);
   });
 
+  it('fences a page built with no third-party traffic to its own origin and the JMAP server (#903)', () => {
+    const strict = buildScriptHashCsp([], { noThirdParty: true, connectSrc: 'https://mail.example.com' });
+    expect(strict).toContain("connect-src 'self' https://mail.example.com");
+    expect(strict).toContain("img-src 'self' data: blob: https://mail.example.com");
+    expect(strict).toContain("font-src 'self' data:");
+    expect(strict).not.toMatch(/ https:( |;|$)/);
+    expect(buildScriptHashCsp([], { noThirdParty: true })).toContain("connect-src 'self' *");
+    const header = buildHeaders({ basePath: '', connectSrc: 'https://mail.example.com', noThirdParty: true });
+    expect(header).toContain("img-src 'self' data: blob: https://mail.example.com");
+    expect(header).not.toMatch(/img-src[^;]* https:( |;)/);
+    expect(buildHeaders({ basePath: '', connectSrc: '*' })).toContain("img-src 'self' data: blob: https:");
+  });
+
   it('writes a 404 shim that parks deep links for known locale/surface pairs only', () => {
     const html = buildNotFoundShim({ basePath: '/webmail', locales: ['de', 'en'] });
     expect(html).toContain('var base = "/webmail"');
@@ -206,6 +222,63 @@ describe('lite build helpers', () => {
     expect(html).toContain('href="/webmail/"');
     // The key the shim writes is the one the app reads.
     expect(LITE_PENDING_PATH_KEY).toBe(APP_LITE_PENDING_PATH_KEY);
+  });
+
+  it('sends a path without a locale to the same path in the reader locale', () => {
+    const html = buildNotFoundShim({ basePath: '/webmail', locales: ['de', 'en', 'zh-TW'], defaultLocale: 'en' });
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)![1];
+    const run = (pathname: string, languages: string[], stored: string | null = null) => {
+      const replace = vi.fn();
+      const location = { pathname, search: '?a=1', hash: '', replace };
+      const storage = { getItem: () => stored, setItem: () => {} };
+      new Function('location', 'navigator', 'localStorage', 'sessionStorage', script)(
+        location, { languages, language: languages[0] }, storage, storage,
+      );
+      return replace.mock.calls[0]?.[0];
+    };
+    expect(run('/webmail/login', ['de-DE'])).toBe('/webmail/de/login?a=1');
+    expect(run('/webmail/mail/thread/x', ['fr-FR'])).toBe('/webmail/en/mail/thread/x?a=1');
+    expect(run('/webmail/login', ['en'], JSON.stringify({ state: { locale: 'zh-TW' } }))).toBe('/webmail/zh-TW/login?a=1');
+    // With a locale the surface logic applies as before; unknown pages stay a 404.
+    expect(run('/webmail/en/nope', ['de'])).toBeUndefined();
+    expect(run('/webmail/de/mail/thread/x', ['en'])).toBe('/webmail/de/mail/');
+    // Outside the mount nothing happens.
+    expect(run('/other/login', ['de'])).toBeUndefined();
+  });
+
+  // /de/gibtsnicht showed the shim's English "This page could not be found".
+  it('shows a page that stays a 404 in the language of its URL, else the reader one', () => {
+    const messages = readNotFoundMessages(process.cwd(), ['ar', 'de', 'en']);
+    const html = buildNotFoundShim({ basePath: '/webmail', locales: ['ar', 'de', 'en'], defaultLocale: 'en', messages });
+    // Without scripts the page reads in English.
+    expect(html).toContain(`<h1 id="not-found-title">${messages.en.title}</h1>`);
+    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][1][1];
+    const run = (pathname: string, languages: string[], stored: string | null = null) => {
+      const node = () => ({ textContent: '', attrs: {} as Record<string, string>, setAttribute(k: string, v: string) { this.attrs[k] = v; } });
+      const nodes: Record<string, ReturnType<typeof node>> = { 'not-found-title': node(), 'not-found-text': node(), 'not-found-home': node() };
+      const document = { documentElement: { lang: 'en', dir: '' }, title: '404', getElementById: (id: string) => nodes[id] };
+      new Function('location', 'navigator', 'localStorage', 'document', script)(
+        { pathname }, { languages, language: languages[0] }, { getItem: () => stored }, document,
+      );
+      return {
+        lang: document.documentElement.lang, dir: document.documentElement.dir, title: nodes['not-found-title'].textContent,
+        text: nodes['not-found-text'].textContent, home: nodes['not-found-home'].textContent, href: nodes['not-found-home'].attrs.href,
+      };
+    };
+    expect(run('/webmail/de/gibtsnicht', ['en-US'])).toEqual({
+      lang: 'de', dir: 'ltr', title: messages.de.title, text: messages.de.description, home: messages.de.home, href: '/webmail/de/',
+    });
+    expect(run('/webmail/ar/nope', ['de'])).toMatchObject({ lang: 'ar', dir: 'rtl', title: messages.ar.title, href: '/webmail/ar/' });
+    // No locale in the URL: the one picked in Settings, then the browser's.
+    expect(run('/webmail/', ['fr'], JSON.stringify({ state: { locale: 'ar' } }))).toMatchObject({ lang: 'ar' });
+    expect(run('/webmail/', ['de-AT'])).toMatchObject({ lang: 'de', title: messages.de.title });
+    expect(run('/webmail/', ['fr'])).toMatchObject({ lang: 'en', title: messages.en.title });
+  });
+
+  it('has not-found texts for every locale', () => {
+    const locales = readdirSync(join(process.cwd(), 'locales'));
+    const messages = readNotFoundMessages(process.cwd(), locales);
+    expect(Object.keys(messages).sort()).toEqual([...locales].sort());
   });
 
   it('renders host snippets and the README for the built variant', () => {
@@ -228,8 +301,19 @@ describe('lite build helpers', () => {
     const readme = buildReadme({ version: '1.10.0', commit: 'abc1234', basePath: '/w', locales: ['en'], jmapServerUrl: 'https://m.example', demoMode: true });
     expect(readme).toContain('# Bulwark Lite 1.10.0 (abc1234)');
     expect(readme).toContain('Demo mode is ON');
-    expect(readme).toContain('permissive-cors = true');
+    // CORS is the registry setting Http.usePermissiveCors; the old TOML key is
+    // not read.
+    expect(readme).toContain('Settings > Network > HTTP > Security');
+    expect(readme).toContain('stalwart-cli update Http --field usePermissiveCors=true');
+    expect(readme).toContain('{"update": {"singleton": {"usePermissiveCors": true}}}');
+    expect(readme).toContain('ReloadSettings');
+    expect(readme).not.toContain('pre-releases');
+    expect(readme).not.toContain('permissive-cors = true');
     expect(readme).toContain('currently `https://m.example`');
+    // OAuth / SSO works in Lite once Stalwart serves it (lib/auth/lite-oauth.ts).
+    expect(readme.match(/Not available in Lite[\s\S]*?handler\)\./)?.[0]).not.toContain('OAuth');
+    expect(readme).toMatch(/OAuth \/ SSO login is not in this build\. It is in Lite when Stalwart serves it/);
+    expect(readme).toContain('--target=stalwart');
   });
 
   it('renders the container nginx template with every header in every header-bearing location', () => {
@@ -256,6 +340,39 @@ describe('lite build helpers', () => {
     expect(unexpectedApiStrings(['/api/brand-new-thing', '/api/config'])).toEqual(['/api/brand-new-thing']);
     expect(LITE_API_STRING_ALLOWLIST).toContain('/api/config');
   });
+
+  it('lets the admin session question of a plugin through: plugins are off in Lite', () => {
+    expect(unexpectedApiStrings(['/api/admin/session'])).toEqual([]);
+    expect(unexpectedApiStrings(['/api/admin/sessions-list'])).toEqual(['/api/admin/sessions-list']);
+  });
+});
+
+describe('the local store in an export', () => {
+  it('finds every engine file, and nothing else', () => {
+    expect(unexpectedEngineFiles([
+      'store-worker.js',
+      'sqlite3mc/2.6.1-3.54.0/sqlite3.mjs',
+      'sqlite3mc\\2.6.1-3.54.0\\sqlite3.wasm',
+      '_next/static/media/sqlite3.wasm',
+      'pst-worker.js',
+      'en/mail/index.html',
+      '_next/static/chunks/app.js',
+    ])).toEqual([
+      'store-worker.js',
+      'sqlite3mc/2.6.1-3.54.0/sqlite3.mjs',
+      'sqlite3mc/2.6.1-3.54.0/sqlite3.wasm',
+      '_next/static/media/sqlite3.wasm',
+    ]);
+  });
+
+  it('removes what a dev checkout holds before a build, and offline mode never starts in Lite', () => {
+    expect(LITE_REMOVED_PATHS).toEqual(expect.arrayContaining(['public/store-worker.js', 'public/sqlite3mc']));
+    // The check moved out of offline-mode.ts with the other ones the first page load asks.
+    const offlineMode = readFileSync(join(process.cwd(), 'lib/offline/availability.ts'), 'utf8');
+    expect(offlineMode).toMatch(/if \(IS_LITE \|\| !hasIndexedDb\(\)\) return false;/);
+    const build = readFileSync(join(process.cwd(), 'scripts/lite/build.mjs'), 'utf8');
+    expect(build).not.toMatch(/build-store-worker/);
+  });
 });
 
 describe('prepare / postbuild / verify against a fake checkout', () => {
@@ -268,6 +385,9 @@ describe('prepare / postbuild / verify against a fake checkout', () => {
       expect(plan).toContain('proxy.ts');
       expect(plan).toContain('app/api');
       expect(plan).toContain('app/(main)/admin');
+      // A static export can't list every message id; Lite doesn't offer pop-outs.
+      expect(LITE_REMOVED_PATHS).toContain('app/(main)/[locale]/popout');
+      expect(LITE_REMOVED_PATHS).toEqual(expect.arrayContaining(['app/(main)/book', 'app/(main)/poll']));
       expect(plan).not.toContain('app/(main)/[locale]/mail/[[...segments]]/page.tsx');
       expect(plan).not.toContain('scripts/lite/smoke/lite.spec.ts');
     } finally {
@@ -474,6 +594,24 @@ describe('Stalwart target: entry document logic (runs in the browser)', () => {
     expect(resolveStalwartBoot('/webmail/en/auth', '/webmail', locales, shells, 'de')?.canonical).toBe('/webmail/en/');
   });
 
+  // A message link in the reader goes through <mount>/open-link/#<token>. The
+  // entry booted the inbox there and dropped the token, so the link never
+  // opened (#2111).
+  it('boots the open-link page, which has no locale, and keeps the address with its token', () => {
+    expect(resolveStalwartBoot('/webmail/open-link/', '/webmail', locales, shells, 'de')).toEqual({ locale: 'de', shell: 'open-link/index.html', canonical: null });
+    expect(resolveStalwartBoot('/open-link/', '', locales, shells, 'en')).toEqual({ locale: 'en', shell: 'open-link/index.html', canonical: null });
+    // Only the page itself, not a view of that name inside a locale.
+    expect(resolveStalwartBoot('/webmail/en/open-link/', '/webmail', locales, shells, 'de')?.shell).toBe('en/index.html');
+  });
+
+  it('opens a view named without a locale in the preferred locale', () => {
+    expect(resolveStalwartBoot('/webmail/calendar', '/webmail', locales, shells, 'de')).toEqual({ locale: 'de', shell: 'de/calendar/index.html', canonical: '/webmail/de/calendar/' });
+    expect(resolveStalwartBoot('/webmail/contacts/', '/webmail', locales, shells, 'en')).toEqual({ locale: 'en', shell: 'en/contacts/index.html', canonical: '/webmail/en/contacts/' });
+    // The rest of the path stays, as it does after a locale.
+    expect(resolveStalwartBoot('/webmail/calendar/week/2026-09-17', '/webmail', locales, shells, 'zh-TW')).toEqual({ locale: 'zh-TW', shell: 'zh-TW/calendar/index.html', canonical: '/webmail/zh-TW/calendar/week/2026-09-17' });
+    expect(resolveStalwartBoot('/plugins/oauth/callback', '', locales, shells, 'en')?.shell).toBe('en/plugins/oauth/callback/index.html');
+  });
+
   it('boots the callback for the locale-free OAuth redirect URI', () => {
     expect(resolveStalwartBoot('/webmail/oauth/callback', '/webmail', locales, shells, 'de')).toEqual({ locale: 'de', shell: 'de/auth/callback/index.html', canonical: '/webmail/de/auth/callback/' });
     expect(resolveStalwartBoot('/webmail/oauth/callback/', '/webmail', locales, shells, 'en')?.shell).toBe('en/auth/callback/index.html');
@@ -586,25 +724,28 @@ describe('Stalwart target: the entry document', () => {
   // Stalwart sends no security headers for an Application: the entry carries
   // its own policy and refuses to run in another origin's frame.
   it('carries a CSP ahead of its script and refuses foreign frames', () => {
-    const csp = buildStalwartEntryCsp();
-    expect(csp).toContain("script-src 'self' 'unsafe-inline'");
+    // No inline script runs but the entry's own, allowed by its hash: the
+    // shells it writes in load their scripts as files.
+    const hashes = inlineScriptHashes(html);
+    expect(hashes).toHaveLength(1);
+    const csp = buildStalwartEntryCsp(hashes);
+    expect(csp).toContain(`script-src 'self' ${hashes[0]};`);
+    expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
     expect(csp).toContain("object-src 'none'");
     expect(csp).toContain("base-uri 'self'");
     expect(csp).not.toContain('frame-ancestors'); // ignored in a <meta>
     const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}" />`;
     expect(html.indexOf(meta)).toBeGreaterThan(-1);
     expect(html.indexOf(meta)).toBeLessThan(html.indexOf('<script>'));
-    expect(html).toContain('window.top.location.origin !== location.origin');
-    expect(html).toMatch(/if \(foreignFrame\) return fail\(/);
+    // Every frame above counts (isForeignFrame), not only the top one.
+    expect(html).toContain('w.parent.location.origin !== win.location.origin');
+    expect(html).toMatch(/if \(isForeignFrame\(window, ""\)\) \{\s*serverAllowsFraming\(window, policyNamesFrameAncestors\)/);
   });
 
-  it('survives both Stalwart rewrites, including the pre-0.16.19 replace-all', () => {
+  it('survives the Stalwart rewrite', () => {
     const current = stalwartRewriteIndex(html, 'webmail', 'my"client');
     expect(current).toContain('<base href="/webmail/" />');
     expect(current).toContain('<meta name="oauth-client-id" content="my&quot;client" />');
-    const legacy = stalwartRewriteIndex(html, 'webmail', 'ignored', { legacy: true });
-    expect(legacy).toContain('<base href="/webmail/" />');
-    expect(legacy).toContain('<meta name="oauth-client-id" content="" />');
     expect(stalwartOauthMeta('a&b<c>')).toBe('<meta name="oauth-client-id" content="a&amp;b&lt;c&gt;"');
   });
 
@@ -626,7 +767,7 @@ describe('Stalwart target: the entry document', () => {
   it('documents the install, reserved prefixes, updates and the redirect URI', () => {
     const readme = buildStalwartReadme({ version: '1.10.0', commit: 'abc1234', locales: ['en'], buildId: 'b' });
     // A tagged release by default: Stalwart verifies nothing it downloads.
-    expect(readme).toContain(`resourceUrl='https://github.com/bulwarkmail/webmail/releases/download/v`);
+    expect(readme).toContain(`resourceUrl='https://github.com/bulwarkmail/webmail/releases/download/1.10.0/`);
     expect(readme).not.toContain(`resourceUrl='https://github.com/bulwarkmail/webmail/releases/latest`);
     expect(readme).toContain(`sha256sum -c ${STALWART_ZIP_NAME}.sha256`);
     expect(readme).toContain('stalwart-cli create Application');
@@ -637,10 +778,57 @@ describe('Stalwart target: the entry document', () => {
     expect(readme).toContain('x:Application/set');
     expect(readme).toContain('sysApplicationCreate');
     expect(readme).toContain('actionUpdateApps');
-    expect(readme).toContain('autoUpdateFrequency');
-    expect(readme).toContain(`releases/download/v1.10.0/${STALWART_ZIP_NAME}`);
+    expect(readme).toContain('autoUpdateInterval');
+    // Release tags carry no "v" prefix (since 1.3.0); the v-URL 404s.
+    expect(readme).toContain(`releases/download/1.10.0/${STALWART_ZIP_NAME}`);
+    expect(readme).not.toContain('releases/download/v1.10.0/');
     expect(readme).toContain('https://mail.example.com/webmail/');
     for (const segment of ['`mail`', '`calendar`', '`admin`', '`account`']) expect(readme).toContain(segment);
+  });
+
+  it('states the Stalwart floor and what a failed download does', () => {
+    const readme = buildStalwartReadme({ version: '1.10.0', commit: 'abc1234', locales: ['en'], buildId: 'b' });
+    expect(readme).toContain('Requires: Stalwart 1.0.3 or later.');
+    // Stalwart keeps the running bundle when a download fails (unpack_all,
+    // common/src/manager/application.rs). A restart with an expired cache and
+    // an unreachable URL leaves it unmounted.
+    expect(readme).toMatch(/A failed download leaves the running bundle online\./);
+    expect(readme).toMatch(/A restart after the\s+cached copy has expired, with `resourceUrl` unreachable, leaves the\s+Application unmounted/);
+    expect(readme).toMatch(/check that `resourceUrl` downloads before running\s+`UpdateApps`/);
+    expect(readme).not.toContain('0.16');
+    expect(readme).not.toContain('firstParty');
+    // Which scopes the settings pages need, and that Lite doesn't ask for them.
+    expect(readme).toMatch(/the `security` and `settings` scopes \(or `full`\)/);
+    expect(readme).toMatch(/Lite asks\s+for the data scopes only/);
+  });
+
+  it('says that tokens are sealed and what shares the origin, with the headers a proxy should send', () => {
+    const readme = buildStalwartReadme({ version: '1.10.0', commit: 'abc1234', locales: ['en'], buildId: 'b' });
+    const security = readme.slice(readme.indexOf('## Security'), readme.indexOf('## Branding'));
+    expect(security).toContain('`/dav/`');
+    expect(security).toContain('`/jmap/download/`');
+    expect(security).toMatch(/```\nContent-Security-Policy: sandbox\nX-Content-Type-Options: nosniff\n```/);
+    expect(security).toMatch(/stored sealed/);
+    expect(security).toMatch(/must not limit `script-src`/);
+    expect(security).toMatch(/static zip on a host name of\s+its own is the safer choice/);
+    expect(readme).toMatch(/Either way it is stored sealed/);
+
+    const statics = buildReadme({ version: '1.10.0', commit: 'abc1234', basePath: '', locales: ['en'] });
+    expect(statics).not.toContain('a plain token');
+    expect(statics).not.toMatch(/Both are readable by\s+any script/);
+    expect(statics).toMatch(/Tokens are stored sealed/);
+    expect(statics).toMatch(/a host name of its\s+own/);
+  });
+
+  it('names the web admin action, asks for HTTPS and keeps single sign-on off the missing list', () => {
+    const readme = buildStalwartReadme({ version: '1.10.0', commit: 'abc1234', locales: ['en'], buildId: 'b' });
+    expect(readme).toContain('**Actions > Update applications**');
+    // Without a secure context there is no crypto.subtle for PKCE, so the
+    // sign-in falls back to a tab-scoped password session.
+    expect(readme).toMatch(/Serve Stalwart over HTTPS\./);
+    // Outside CI the build refuses to delete files unless told the tree is throwaway.
+    expect(readme).toContain('npm run build:lite -- --in-place --target=stalwart');
+    expect(readme).not.toContain('OAuth/SSO via an external identity provider');
   });
 });
 
@@ -779,6 +967,9 @@ describe('Stalwart target: postbuild + verify against a fake checkout', () => {
       const names = listZipEntries(readFileSync(result.zipPath!)).map((e) => e.name);
       expect(names).toContain('index.html');
       expect(names).toContain('en/mail/index.html');
+      // Stalwart 1.0 refuses a bundle without this manifest at the root.
+      expect(names).toContain('stalwart-app.json');
+      expect(JSON.parse(readFileSync(join(out, 'stalwart-app.json'), 'utf8'))).toEqual({ id: 'bulwark-webmail', version: expect.stringMatching(/^\d+\.\d+\.\d+/) });
       expect(names.some((n) => n.startsWith('out/'))).toBe(false);
 
       const verdict = verifyExport({ root });

@@ -4,16 +4,21 @@
  * into memory, clear stores, then restore B's cached state.
  */
 
-import { useEmailStore } from '@/stores/email-store';
+import { emailStoreIfCreated } from '@/stores/email/store-handle';
+import { accountSwitchState } from '@/stores/email/initial-state';
 import { useContactStore } from '@/stores/contact-store';
 import { useCalendarStore } from '@/stores/calendar-store';
 import { useFilterStore } from '@/stores/filter-store';
-import { DEFAULT_SEARCH_FILTERS } from '@/lib/jmap/search-utils';
 import { useIdentityStore } from '@/stores/identity-store';
 import { useVacationStore } from '@/stores/vacation-store';
 import { useFileStore } from '@/stores/file-store';
+import { useTaskStore } from '@/stores/task-store';
+import { clearContactPhotoCache } from '@/lib/contact-photo-cache';
 import { bumpStoreEpoch } from '@/lib/store-epoch';
 import { useAccountSecurityStore } from '@/stores/account-security-store';
+import type { IJMAPClient } from '@/lib/jmap/client-interface';
+import { resetTeamMailboxStore } from '@/stores/team-mailbox-store';
+import { clearTeamListFilter } from '@/lib/team-mailboxes/list-filter';
 
 // Minimal snapshot shapes - we only capture what we need
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -32,7 +37,8 @@ const cache = new Map<string, AccountSnapshot>();
 
 /** Capture current store states for the given account */
 export function snapshotAccount(accountId: string): void {
-  const emailState = useEmailStore.getState();
+  // The mail store exists once the mail view loaded it; before that there is no mail to keep.
+  const emailState = emailStoreIfCreated()?.getState();
   const contactState = useContactStore.getState();
   const calendarState = useCalendarStore.getState();
   const filterState = useFilterStore.getState();
@@ -44,7 +50,7 @@ export function snapshotAccount(accountId: string): void {
   // fields onto a shared email object) must not retroactively corrupt a
   // snapshot taken earlier.
   cache.set(accountId, {
-    email: {
+    email: emailState ? {
       emails: [...emailState.emails],
       mailboxes: [...emailState.mailboxes],
       selectedEmail: emailState.selectedEmail,
@@ -58,7 +64,7 @@ export function snapshotAccount(accountId: string): void {
       listOrder: emailState.listOrder,
       emailListSync: emailState.emailListSync,
       threadEmailCounts: new Map(emailState.threadEmailCounts),
-    },
+    } : {},
     contact: {
       contacts: [...contactState.contacts],
       addressBooks: [...contactState.addressBooks],
@@ -68,6 +74,8 @@ export function snapshotAccount(accountId: string): void {
       calendars: [...calendarState.calendars],
       events: [...calendarState.events],
       selectedCalendarIds: [...calendarState.selectedCalendarIds],
+      calendarSelectionChosen: calendarState.calendarSelectionChosen,
+      knownCalendarIds: calendarState.knownCalendarIds,
       viewMode: calendarState.viewMode,
       supportsCalendar: calendarState.supportsCalendar,
     },
@@ -78,6 +86,7 @@ export function snapshotAccount(accountId: string): void {
     identity: {
       identities: [...identityState.identities],
       preferredPrimaryId: identityState.preferredPrimaryId,
+      preferredPrimaryAccountId: identityState.preferredPrimaryAccountId,
     },
     vacation: {
       isEnabled: vacationState.isEnabled,
@@ -102,7 +111,7 @@ export function restoreAccount(accountId: string): boolean {
 
   clearAllStores();
 
-  useEmailStore.setState(snapshot.email);
+  emailStoreIfCreated()?.setState(snapshot.email);
   useContactStore.setState(snapshot.contact);
   useCalendarStore.setState(snapshot.calendar);
   useFilterStore.setState(snapshot.filter);
@@ -117,37 +126,22 @@ export function clearAllStores(): void {
   // In-flight fetches of the outgoing account must not land in the stores
   // the next account is about to fill.
   bumpStoreEpoch();
-  useEmailStore.setState({
-    emails: [],
-    mailboxes: [],
-    selectedEmail: null,
-    selectedMailbox: '',
-    isLoading: false,
-    error: null,
-    searchQuery: '',
-    quota: null,
-    isPushConnected: false,
-    lastPushUpdate: null,
-    newEmailNotification: null,
-    selectedEmailKeys: new Set<string>(),
-    hasMoreEmails: false,
-    totalEmails: 0,
-    expandedThreadIds: new Set<string>(),
-    threadEmailsCache: new Map(),
-    isLoadingThread: null,
-    selectedKeyword: null,
-    tagCounts: {},
-    listOrder: [],
-    listHold: null,
-    emailListSync: null,
-    threadEmailCounts: new Map(),
-    searchFilters: { ...DEFAULT_SEARCH_FILTERS },
-    isAdvancedSearchOpen: false,
-  });
+  // Everything the outgoing login's view held, but the per-login caches
+  // the sidebar shows for every login (accountSwitchState).
+  const emailStore = emailStoreIfCreated();
+  // A search still running is the outgoing login's: stop its request too.
+  emailStore?.getState().searchAbortController?.abort();
+  emailStore?.setState(accountSwitchState());
   useIdentityStore.getState().clearIdentities();
   useContactStore.getState().clearContacts();
+  // Downloaded contact photos are object URLs keyed by blobId; revoke them
+  // with the contacts they belong to.
+  clearContactPhotoCache();
   useVacationStore.getState().clearState();
   useCalendarStore.getState().clearState();
+  // The task list is the account's too: left in place, the next account shows
+  // it until its own arrives, and a fetch still under way could put it back.
+  useTaskStore.getState().clearTasks();
   useFilterStore.getState().clearState();
   // 2FA state, app passwords and API keys are the account's own: left in
   // place, the page shows them for the next account and "Remove" sends
@@ -161,6 +155,43 @@ export function clearAllStores(): void {
   // from the mail view, then navigate to Files). Clearing centrally makes the
   // reset happen on every switch path, not just the one the component observes.
   useFileStore.getState().clearClient();
+  // Team notes are per login: their texts, the seen marks and the chosen
+  // team filter go with the account (they load again on the next visit).
+  resetTeamMailboxStore();
+  clearTeamListFilter();
+}
+
+/**
+ * Drops what the mail list still shows of a login that was signed out while
+ * another one stays active: the login's folder, when the Pro sidebar had it
+ * open (`viewingAccountId`), for the active login's Inbox, and the login's
+ * rows, its open message and its open conversations in a list that mixes
+ * accounts. Without the login's client nothing done to them could reach its
+ * server, and through any other login the same ids name other messages.
+ */
+export function forgetAccountRows(accountId: string, activeClient: IJMAPClient | null): void {
+  const store = emailStoreIfCreated();
+  if (!store) return;
+  const state = store.getState();
+  if (state.viewingAccountId === accountId) {
+    const inbox = state.mailboxes.find((m) => m.role === 'inbox' && !m.isShared);
+    state.selectAccountMailbox(null, inbox?.id ?? '');
+    store.setState({ emails: [] });
+    if (activeClient && inbox) void store.getState().fetchEmails(activeClient, inbox.id);
+    return;
+  }
+  const gone = (email: { sourceClientAccountId?: string } | null) => email?.sourceClientAccountId === accountId;
+  // emailKeyFor and threadKeyFor: "<login>/<account>:<id>".
+  const goneKey = (key: string) => key.startsWith(`${accountId}/`);
+  const openThreads = [...state.expandedThreadIds, ...state.threadEmailsCache.keys()];
+  if (!state.emails.some(gone) && !gone(state.selectedEmail) && !openThreads.some(goneKey)) return;
+  store.setState((s) => ({
+    emails: s.emails.filter((email) => !gone(email)),
+    selectedEmail: gone(s.selectedEmail) ? null : s.selectedEmail,
+    selectedEmailKeys: new Set([...s.selectedEmailKeys].filter((key) => !goneKey(key))),
+    expandedThreadIds: new Set([...s.expandedThreadIds].filter((key) => !goneKey(key))),
+    threadEmailsCache: new Map([...s.threadEmailsCache].filter(([key]) => !goneKey(key))),
+  }));
 }
 
 /** Evict cached state for one account */

@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { useEmailStore, resolveSelectedEmails } from '../email-store';
+import { useEmailStore } from '../email-store';
+import { resolveSelectedEmails } from '@/stores/email/source-batches';
 import { useAuthStore } from '../auth-store';
 import { emailKeyFor } from '@/lib/thread-utils';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
+import { useSettingsStore } from '@/stores/settings-store';
 
 /**
  * Batch actions over a selection that holds a namesake: the same email id in
@@ -31,11 +33,11 @@ const mailbox = (overrides: Partial<Mailbox>): Mailbox => ({
   ...overrides,
 } as Mailbox);
 
-const makeClient = () => ({
+const makeClient = (mailboxes: Mailbox[]) => ({
   batchDeleteEmails: vi.fn().mockResolvedValue(undefined),
   batchMoveEmails: vi.fn().mockResolvedValue(undefined),
   batchMarkAsRead: vi.fn().mockResolvedValue(undefined),
-  getMailboxes: vi.fn().mockResolvedValue([]),
+  getMailboxes: vi.fn().mockResolvedValue(mailboxes),
 }) as unknown as IJMAPClient & Record<string, ReturnType<typeof vi.fn>>;
 
 const a = twin('account-a');
@@ -44,8 +46,11 @@ let clientA: ReturnType<typeof makeClient>;
 let clientB: ReturnType<typeof makeClient>;
 
 beforeEach(() => {
-  clientA = makeClient();
-  clientB = makeClient();
+  useSettingsStore.setState({ deleteAction: 'trash' } as never);
+  const trashA = mailbox({ id: 'trash-a', name: 'Trash', role: 'trash', accountId: 'account-a' });
+  const trashB = mailbox({ id: 'trash-b', name: 'Trash', role: 'trash', accountId: 'account-b' });
+  clientA = makeClient([trashA]);
+  clientB = makeClient([trashB]);
   useAuthStore.setState({
     activeAccountId: 'account-a',
     client: clientA,
@@ -62,8 +67,8 @@ beforeEach(() => {
     lastSelectedEmailKey: null,
     mailboxes: [],
     accountMailboxes: {
-      'account-a': [mailbox({ id: 'trash-a', name: 'Trash', role: 'trash', accountId: 'account-a' })],
-      'account-b': [mailbox({ id: 'trash-b', name: 'Trash', role: 'trash', accountId: 'account-b' })],
+      'account-a': [trashA],
+      'account-b': [trashB],
     },
     error: null,
   });
@@ -72,7 +77,8 @@ beforeEach(() => {
 describe('batch actions with a namesake in another account', () => {
   it('permanently deletes only the ticked account copy', async () => {
     useEmailStore.getState().toggleEmailSelection(b);
-    await useEmailStore.getState().batchDelete(clientA, true);
+    useSettingsStore.setState({ deleteAction: 'permanent' } as never);
+    await useEmailStore.getState().batchDelete(clientA);
 
     expect(clientB.batchDeleteEmails).toHaveBeenCalledWith(['eiaaaabc'], 'account-b');
     expect(clientA.batchDeleteEmails).not.toHaveBeenCalled();
@@ -89,6 +95,7 @@ describe('batch actions with a namesake in another account', () => {
   });
 
   it('keeps the namesake whose account has no trash when the other one moved', async () => {
+    vi.mocked(clientA.getMailboxes).mockResolvedValue([]);
     useEmailStore.setState({
       accountMailboxes: {
         'account-a': [],
@@ -147,7 +154,8 @@ describe('selection reaching expanded thread members', () => {
       threadEmailsCache: new Map([['account-a/account-a:thr', [row, member]]]),
       selectedEmailKeys: new Set([emailKeyFor(member)]),
     });
-    await useEmailStore.getState().batchDelete(clientA, true);
+    useSettingsStore.setState({ deleteAction: 'permanent' } as never);
+    await useEmailStore.getState().batchDelete(clientA);
 
     expect(clientA.batchDeleteEmails).toHaveBeenCalledWith(['member'], 'account-a');
   });

@@ -1,13 +1,12 @@
 "use client";
 
-import { useCallback, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useId, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Search, X } from "@/components/icons";
-import { cn } from "@/lib/utils";
-import { Input } from "@/components/ui/input";
+import { ToolbarSearch } from "@/components/ui/toolbar";
 import { useContactStore } from "@/stores/contact-store";
 import { useSearchHistoryStore } from "@/stores/search-history-store";
-import { buildSearchSuggestions, type ContactSuggestion, type SearchSuggestion } from "@/lib/search-suggestions";
+import { buildSearchSuggestions, listSenderMatches, type ContactSuggestion, type SearchSuggestion } from "@/lib/search-suggestions";
+import { useEmailStore } from "@/stores/email-store";
 import { SearchSuggestions, suggestionOptionId } from "./search-suggestions";
 
 export type ContactSearchField = "from" | "to";
@@ -26,6 +25,14 @@ interface SearchBoxProps {
   autoFocus?: boolean;
   /** Overrides the default placeholder, which carries the `/` shortcut hint. */
   placeholder?: string;
+  /** A control at the end of the field, after the clear button (the filter toggle). */
+  trailing?: React.ReactNode;
+  /**
+   * Escape closes the innermost open thing first: the suggestions, then
+   * what this returns true for having closed (the filter panel), and only
+   * then leaves the search.
+   */
+  onEscape?: () => boolean;
 }
 
 /**
@@ -35,11 +42,10 @@ interface SearchBoxProps {
  * reuses the composer's contact autocomplete lookup so directory principals,
  * address-book contacts and recent recipients all surface here too.
  */
-export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact, disabled = false, title, autoFocus, placeholder }: SearchBoxProps) {
+export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact, disabled = false, title, autoFocus, placeholder, trailing, onEscape }: SearchBoxProps) {
   const t = useTranslations("sidebar");
   const listId = `search-suggestions-${useId().replace(/:/g, "")}`;
 
-  const containerRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(-1);
   // The text being typed belongs to the box until it is submitted, cleared or
@@ -66,7 +72,10 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
   const suggestions = useMemo<SearchSuggestion[]>(() => {
     const query = draft.trim();
     const matches = query ? getAutocomplete(query).filter((r) => !r.group && r.email) : [];
-    return buildSearchSuggestions(draft, recentSearches, matches);
+    // Then the senders of the mail on screen, read as typed (no subscription:
+    // the list changing doesn't need the box drawn again).
+    const senders = query ? listSenderMatches(useEmailStore.getState().emails, query) : [];
+    return buildSearchSuggestions(draft, recentSearches, [...matches, ...senders]);
     // The three store slices are inputs of getAutocomplete (read via get()),
     // not of this closure — list them so the memo recomputes when they load.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -96,6 +105,18 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (!showDropdown) {
+      // Escape leaves the search, as the clear button does. The field's own
+      // Escape emptied only the text and left the results on screen.
+      if (e.key === "Escape" && onEscape?.()) {
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "Escape" && (draft || value)) {
+        e.preventDefault();
+        setDraft("");
+        if (value) onClear();
+        return;
+      }
       if (e.key === "ArrowDown" && suggestions.length > 0 && !disabled) {
         e.preventDefault();
         setOpen(true);
@@ -121,7 +142,7 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
   };
 
   return (
-    <div ref={containerRef} className="relative flex-1">
+    <div className="relative flex-1">
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -134,16 +155,13 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
             onClear();
           }
         }}
-        className="relative"
       >
-        <Search className="absolute start-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-        {/* type="search": Bitwarden skips search fields unconditionally (it
-            honours data-bwignore only when the user opted in) and otherwise
-            offered logins here. */}
-        <Input
-          type="search"
+        <ToolbarSearch
           autoFocus={autoFocus}
-          placeholder={placeholder ?? t("search_placeholder_hint")}
+          // Short, so a narrow list column doesn't cut it; the "/" shortcut
+          // shows as a key cap instead of in the text.
+          placeholder={placeholder ?? t("search_placeholder")}
+          shortcut="/"
           value={draft}
           onChange={(e) => {
             setDraft(e.target.value);
@@ -155,14 +173,24 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
           onBlur={(e) => {
             // Focus moving into the dropdown (e.g. its action buttons) keeps it open.
             const next = e.relatedTarget as Node | null;
-            if (next && containerRef.current?.contains(next)) return;
+            if (next && document.getElementById(listId)?.contains(next)) return;
             // Anything that reads the query from outside (the filter panel's
             // search) sees what was typed once focus moves to it.
             commitDraft();
+            // A search still in force shows its text: an emptied box the
+            // page kept the search for (only Enter, Escape or ✕ leave it)
+            // gets the text back, instead of a placeholder over its results.
+            if (!draft.trim() && value) setDraft(value);
             close();
           }}
           onKeyDown={handleKeyDown}
-          className={cn("ps-9 h-9 [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none", draft && "pe-8")}
+          onClear={() => {
+            setDraft("");
+            close();
+            onClear();
+          }}
+          clearLabel={t("clear_search")}
+          trailing={trailing}
           role="combobox"
           aria-expanded={showDropdown}
           aria-controls={listId}
@@ -174,20 +202,6 @@ export function SearchBox({ value, onChange, onSubmit, onClear, onSelectContact,
           disabled={disabled}
           title={title}
         />
-        {draft && (
-          <button
-            type="button"
-            onClick={() => {
-              setDraft("");
-              close();
-              onClear();
-            }}
-            className="absolute end-2 top-1/2 transform -translate-y-1/2 p-1 rounded-full hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
-            aria-label={t("clear_search")}
-          >
-            <X className="w-4 h-4" />
-          </button>
-        )}
       </form>
       {showDropdown && (
         <SearchSuggestions

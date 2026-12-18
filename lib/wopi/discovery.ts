@@ -1,5 +1,7 @@
 import { configManager } from '@/lib/admin/config-manager';
+import { observeUpstream } from '@/lib/metrics/upstream';
 import { logger } from '@/lib/logger';
+import { parseHttpUrl } from '@/lib/http-url';
 
 /**
  * WOPI client discovery (#425).
@@ -123,10 +125,10 @@ export async function getWopiActions(): Promise<WopiActions | null> {
 
 async function fetchWopiActions(discoveryUrl: string): Promise<WopiActions | null> {
   try {
-    const res = await fetch(discoveryUrl, {
+    const res = await observeUpstream('wopi', () => fetch(discoveryUrl, {
       headers: { Accept: 'text/xml' },
       signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
-    });
+    }));
     if (!res.ok) {
       logger.warn('WOPI discovery fetch failed', { discoveryUrl, status: res.status });
       return null;
@@ -147,12 +149,7 @@ async function fetchWopiActions(discoveryUrl: string): Promise<WopiActions | nul
 }
 
 function httpOrigin(url: string): string {
-  try {
-    const parsed = new URL(url.replace(/<[^>]*>/g, ''));
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : '';
-  } catch {
-    return '';
-  }
+  return parseHttpUrl(url.replace(/<[^>]*>/g, ''))?.origin ?? '';
 }
 
 /**

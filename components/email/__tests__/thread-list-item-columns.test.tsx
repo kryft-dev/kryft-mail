@@ -2,7 +2,8 @@ import { render, screen, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ThreadListItem } from '../thread-list-item';
 import { ListColumnsHeader } from '../list-columns';
-import { useSettingsStore, DEFAULT_KEYWORDS } from '@/stores/settings-store';
+import { useSettingsStore } from '@/stores/settings-store';
+import { DEFAULT_KEYWORDS } from '@/stores/settings-keywords';
 import { useEmailStore } from '@/stores/email-store';
 import { useUIStore } from '@/stores/ui-store';
 import { groupEmailsByThread } from '@/lib/thread-utils';
@@ -15,7 +16,7 @@ vi.mock('@/hooks/use-email-drag', () => ({
 vi.mock('@/stores/auth-store', () => {
   const state = { identities: [], username: null };
   return {
-    useAuthStore: (selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state),
+    useAuthStore: Object.assign((selector?: (s: typeof state) => unknown) => (selector ? selector(state) : state), { getState: () => state, subscribe: () => () => {} }),
   };
 });
 
@@ -55,7 +56,7 @@ const sizeCells = (c: HTMLElement) => Array.from(c.querySelectorAll('[data-list-
 
 describe('message list rows under the bottom reading pane (#262)', () => {
   beforeEach(() => {
-    useUIStore.setState({ isMobile: false, isTablet: false, isDesktop: true });
+    useUIStore.setState({ isMobile: false, isCompact: false, isDesktop: true });
     useSettingsStore.setState({
       emailKeywords: [...DEFAULT_KEYWORDS],
       showPreview: true,
@@ -78,8 +79,14 @@ describe('message list rows under the bottom reading pane (#262)', () => {
     expect(screen.getByText(/Preview text/)).toBeInTheDocument();
   });
 
-  it('keeps stacked rows on a tablet, which shows the split layout', () => {
-    useUIStore.setState({ isMobile: false, isTablet: true, isDesktop: false });
+  it('draws one line on a compact desktop too, which shows the bottom pane', () => {
+    useUIStore.setState({ isMobile: false, isCompact: true, isDesktop: true });
+    const { container } = renderEmails([makeEmail()]);
+    expect(container.querySelector('p')).toBeNull();
+  });
+
+  it('keeps stacked rows on a phone', () => {
+    useUIStore.setState({ isMobile: true, isCompact: false, isDesktop: false });
     const { container } = renderEmails([makeEmail()]);
     expect(container.querySelector('p')).not.toBeNull();
   });

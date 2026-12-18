@@ -2,23 +2,22 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  CalendarEvent,
-  Folder,
   Grid3x3,
-  Users,
-  HelpCircle,
+  Keyboard,
   Mail,
   Menu,
   Puzzle,
   Settings,
   Shield,
-  SlidersHorizontal,
-  iconForName,
+  iconForName, Calendar, ListCheck, Users, Filter, Folder,
 } from "@/components/icons";
 import type { AppIcon as AppIconType } from "@/components/icons";
+import { useOutsidePress } from "@/hooks/use-dismiss";
 import { useTranslations } from "next-intl";
-import { Link, usePathname } from "@/i18n/navigation";
+import { Link, usePathname, useRouter } from "@/i18n/navigation";
 import { useAuthStore } from "@/stores/auth-store";
+import { useAccountStore } from "@/stores/account-store";
+import { toUnicodeEmail } from "@/lib/idn";
 import { useShallow } from "zustand/react/shallow";
 import { useCalendarStore } from "@/stores/calendar-store";
 import { useConfig } from "@/hooks/use-config";
@@ -30,8 +29,14 @@ import { useMenuNavigation } from "@/hooks/use-menu-navigation";
 import { getPathPrefix, withBasePath } from "@/lib/browser-navigation";
 import { useStalwartAdmin } from "@/hooks/use-stalwart-admin";
 import { useUpdateStore, selectHasUpdate } from "@/stores/update-store";
-import { cn } from "@/lib/utils";
+import { cn } from "@/lib/cn";
+import { interceptLeave } from "@/lib/leave-guard";
+import { openKeyboardShortcuts } from "@/lib/app-commands";
+import { useSettingsStore } from "@/stores/settings-store";
 import { AccountSwitcher } from "@/components/layout/account-switcher";
+import { useAllAccountsReachable, useMailCommand } from "@/hooks/use-all-accounts";
+import { SidebarAppIcon } from "@/components/layout/sidebar-app-icon";
+import { SidebarAppBadge, useSidebarAppBadges } from "@/components/layout/sidebar-app-badge";
 import { SearchBox, type ContactSearchField } from "@/components/search/search-box";
 import { PluginActions } from "@/components/plugins/plugin-actions";
 import { usePluginPages, pluginPageHref, isPluginPageActive } from "@/hooks/use-plugin-pages";
@@ -76,9 +81,17 @@ interface MvTopBarProps {
   onInlineApp?: (appId: string, url: string, name: string) => void;
   onCloseInlineApp?: () => void;
   activeAppId?: string | null;
-  /** Opens the merged across-accounts inbox from the account popover. */
+  /**
+   * Opens the merged across-accounts inbox from the account popover. Outside
+   * mail the bar opens mail on that inbox itself, when it can be built.
+   */
   onSelectAllInboxes?: () => void;
   allInboxesSelected?: boolean;
+  /**
+   * The list merges mail from more than one account, as the all-accounts
+   * folders do, so no single address names it and the bar keeps the brand.
+   */
+  spansAccounts?: boolean;
 }
 
 /**
@@ -99,22 +112,46 @@ export function MvTopBar({
   activeAppId,
   onSelectAllInboxes,
   allInboxesSelected = false,
+  spansAccounts = false,
 }: MvTopBarProps) {
   const t = useTranslations("sidebar");
   const tSearch = useTranslations("advanced_search");
+  const tShell = useTranslations("shell");
   const pathname = usePathname();
+  const router = useRouter();
+  const allInboxesReachable = useAllAccountsReachable();
+  const runMailCommand = useMailCommand();
+  // Every app gets the same cluster: shortcuts and "All inboxes" work from
+  // Calendar, Contacts, Files and Settings too, not only from mail.
+  const showShortcuts = onShowShortcuts ?? openKeyboardShortcuts;
+  const selectAllInboxes = onSelectAllInboxes ?? (allInboxesReachable ? () => runMailCommand("all-inboxes") : undefined);
   const { appName, appLogoLightUrl, appLogoDarkUrl } = useConfig();
   const resolvedTheme = useThemeStore((s) => s.resolvedTheme);
   const toggleSidebarCollapsed = useUIStore((s) => s.toggleSidebarCollapsed);
 
   const client = useAuthStore((s) => s.client);
+  // With more than one account the brand gives way to the active account's
+  // address: the default layout shows it above the folders, and Mountain View
+  // has no such line, so the avatar's initials were the only hint. Users know
+  // which app they are in; which account they are in is what they look for.
+  const activeAccountId = useAuthStore((s) => s.activeAccountId);
+  const accounts = useAccountStore((s) => s.accounts);
+  const activeAccount = accounts.length > 1 && !spansAccounts
+    ? accounts.find((a) => a.id === activeAccountId)
+    : undefined;
+  const accountAddress = activeAccount ? toUnicodeEmail(activeAccount.email || activeAccount.username) : "";
   const { supportsCalendar } = useCalendarStore(useShallow((state) => ({ supportsCalendar: state.supportsCalendar })));
   const calendarEnabled = usePolicyStore((s) => s.isFeatureEnabled("calendarEnabled"));
+  // Tasks as their own app (#1698), as the rail has them.
+  const tasksAppChosen = useSettingsStore((s) => s.enableCalendarTasks && s.showTasksApp);
+  const tasksPolicyEnabled = usePolicyStore((s) => s.isFeatureEnabled("calendarTasksEnabled"));
+  const tasksAppShown = tasksAppChosen && tasksPolicyEnabled;
   const contactsEnabled = usePolicyStore((s) => s.isFeatureEnabled("contactsEnabled"));
   const filesEnabled = usePolicyStore((s) => s.isFeatureEnabled("filesEnabled"));
   // The same gate the navigation rail puts on its "add app" button.
   const sidebarAppsEnabled = usePolicyStore((s) => s.isFeatureEnabled("sidebarAppsEnabled"));
   const sidebarApps = useResolvedSidebarApps();
+  const appBadge = useSidebarAppBadges();
   const pluginPages = usePluginPages();
   const isStalwartAdmin = useStalwartAdmin();
   const hasUpdate = useUpdateStore(selectHasUpdate);
@@ -134,23 +171,15 @@ export function MvTopBar({
     triggerRef: appsButtonRef,
   });
 
-  useEffect(() => {
-    if (!appsOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (
-        appsButtonRef.current?.contains(e.target as Node) ||
-        appsMenuRef.current?.contains(e.target as Node)
-      ) return;
-      setAppsOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [appsOpen, appsMenuRef]);
+  useOutsidePress(appsOpen, [appsButtonRef, appsMenuRef], () => setAppsOpen(false));
 
   const apps: Array<{ id: string; icon: AppIconType; label: string; href: string }> = [
     { id: "mail", icon: Mail, label: t("mail"), href: "/" },
     ...(supportsCalendar && calendarEnabled
-      ? [{ id: "calendar", icon: CalendarEvent, label: t("calendar"), href: "/calendar" }]
+      ? [{ id: "calendar", icon: Calendar, label: t("calendar"), href: "/calendar" }]
+      : []),
+    ...(supportsCalendar && calendarEnabled && tasksAppShown
+      ? [{ id: "tasks", icon: ListCheck, label: t("tasks"), href: "/tasks" }]
       : []),
     ...((client?.supportsContacts() ?? false) && contactsEnabled
       ? [{ id: "contacts", icon: Users, label: t("contacts"), href: "/contacts" }]
@@ -172,6 +201,7 @@ export function MvTopBar({
     <header
       className="mv-topbar flex items-center h-16 gap-2 ps-1 pe-4 shrink-0 bg-[var(--mv-canvas)]"
       data-mv-topbar=""
+      data-plugin-list-avoid=""
     >
       {/* Brand block: occupies the sidebar's own column width */}
       <div className={cn("flex items-center gap-1 shrink-0", !showMenuButton && "ps-3")}>
@@ -185,21 +215,37 @@ export function MvTopBar({
             <Menu className="w-5 h-5" />
           </button>
         )}
-        <Link href="/" className="flex items-center gap-2 pe-4 min-w-0" aria-label={appName}>
+        <Link
+          href="/"
+          onClick={(e) => { interceptLeave(e); }}
+          className="flex items-center gap-2 pe-4 min-w-0"
+          aria-label={accountAddress ? undefined : appName}
+        >
           {logoUrl ? <img src={logoUrl} alt="" className="w-8 h-8 object-contain" /> : null}
-          <span className="text-[22px] leading-none text-foreground/80 truncate">{appName}</span>
+          {accountAddress ? (
+            <span data-testid="mv-topbar-account" className="max-w-[14rem] text-base leading-none text-foreground truncate" dir="ltr" title={accountAddress}>{accountAddress}</span>
+          ) : (
+            <span className="text-[1.375rem] leading-none text-foreground truncate">{appName}</span>
+          )}
         </Link>
       </div>
 
-      {/* Search: left-anchored and capped, not centred */}
+      {/* Search: left-anchored and capped, not centred. It takes the free width
+          before the spacer gets any; shared equally, it stayed half as wide as
+          it could be, which at large text left no room for its own icons. */}
       {search && (
-        <div className="mv-topbar-search relative flex items-center gap-1 flex-1 min-w-0 max-w-[720px]">
+        <div className="mv-topbar-search relative flex items-center gap-1 flex-1 grow-[9999] min-w-0 max-w-[720px]">
           <SearchBox
             value={search.query}
             onChange={search.onQueryChange}
             onSubmit={search.onSubmit}
             onClear={search.onClear}
             onSelectContact={search.onSelectContact}
+            onEscape={() => {
+              if (!search.filtersOpen) return false;
+              search.onToggleFilters();
+              return true;
+            }}
             disabled={search.disabled}
             placeholder={t("search_placeholder")}
           />
@@ -218,9 +264,9 @@ export function MvTopBar({
             title={tSearch("toggle_filters")}
             aria-label={tSearch("toggle_filters")}
           >
-            <SlidersHorizontal className="w-5 h-5" />
+            <Filter className="w-5 h-5" />
             {!search.filtersOpen && search.activeFilterCount > 0 && (
-              <span className="absolute top-1.5 end-1.5 grid place-items-center w-4 h-4 text-[10px] font-bold rounded-full bg-primary text-primary-foreground">
+              <span className="absolute top-1.5 end-1.5 grid place-items-center w-4 h-4 text-[0.625rem] font-bold rounded-full bg-primary text-primary-foreground">
                 {search.activeFilterCount}
               </span>
             )}
@@ -246,26 +292,24 @@ export function MvTopBar({
 
       <div className="flex items-center gap-1 shrink-0">
         <NotificationBell placement="below" className="w-12 h-12 rounded-full" />
-        {onShowShortcuts && (
-          <button
-            type="button"
-            onClick={onShowShortcuts}
-            className="grid place-items-center w-12 h-12 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
-            title={t("keyboard_shortcuts")}
-            aria-label={t("keyboard_shortcuts")}
-          >
-            {/* Gmail's help button, which is where it keeps the shortcuts too. */}
-            <HelpCircle className="w-5 h-5" />
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={showShortcuts}
+          className="grid place-items-center w-12 h-12 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
+          title={t("keyboard_shortcuts")}
+          aria-label={t("keyboard_shortcuts")}
+        >
+          <Keyboard className="w-5 h-5" />
+        </button>
         {/* Admin (Stalwart admins), as in the navigation rail this bar replaces.
             A hard navigation because /admin lives outside the [locale] tree. */}
         {isStalwartAdmin && (
           <a
             href={`${getPathPrefix()}/admin`}
+            onClick={(e) => { interceptLeave(e); }}
             className="relative grid place-items-center w-12 h-12 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
             title={t("admin")}
-            aria-label={t("admin")}
+            aria-label={hasUpdate ? `${t("admin")}, ${tShell(updateImportant ? "update_important" : "update_available")}` : t("admin")}
           >
             <Shield className="w-5 h-5" />
             {hasUpdate && (
@@ -274,13 +318,14 @@ export function MvTopBar({
                   "absolute top-3 end-3 w-2 h-2 rounded-full ring-2 ring-background",
                   updateImportant ? "bg-red-500" : "bg-amber-500",
                 )}
-                aria-label={updateImportant ? "Important update available" : "Update available"}
+                aria-hidden="true"
               />
             )}
           </a>
         )}
         <Link
           href="/settings"
+          onClick={(e) => { interceptLeave(e); }}
           className="grid place-items-center w-12 h-12 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
           title={t("settings")}
           aria-label={t("settings")}
@@ -322,8 +367,11 @@ export function MvTopBar({
                       key={app.id}
                       href={app.href}
                       role="menuitem"
-                      onClick={() => {
-                        if (activeAppId) onCloseInlineApp?.();
+                      onClick={(e) => {
+                        // The menu is gone by the time the user answers,
+                        // so the way out is replayed, not re-clicked.
+                        const leave = () => { if (activeAppId) onCloseInlineApp?.(); };
+                        if (!interceptLeave(e, () => { leave(); router.push(app.href); })) leave();
                         setAppsOpen(false);
                       }}
                       className={cn(
@@ -345,8 +393,9 @@ export function MvTopBar({
                       role="menuitem"
                       title={page.pluginName}
                       data-plugin-page-link={`${page.pluginId}/${page.id}`}
-                      onClick={() => {
-                        if (activeAppId) onCloseInlineApp?.();
+                      onClick={(e) => {
+                        const leave = () => { if (activeAppId) onCloseInlineApp?.(); };
+                        if (!interceptLeave(e, () => { leave(); router.push(pluginPageHref(page)); })) leave();
                         setAppsOpen(false);
                       }}
                       className={cn(
@@ -360,7 +409,6 @@ export function MvTopBar({
                   );
                 })}
                 {sidebarApps.map((app) => {
-                  const AppIcon = iconForName(app.icon);
                   return (
                     <button
                       key={app.id}
@@ -380,8 +428,13 @@ export function MvTopBar({
                         "flex flex-col items-center gap-1.5 rounded-lg py-3 px-1 text-center transition-colors hover:bg-muted",
                         activeAppId === app.id && "bg-muted"
                       )}
+                      aria-label={appBadge(app).label}
+                      title={appBadge(app).stateText}
                     >
-                      {AppIcon ? <AppIcon className="w-6 h-6 text-muted-foreground" /> : null}
+                      <span className="relative">
+                        <SidebarAppIcon app={app} className="w-6 h-6 text-muted-foreground" />
+                        <SidebarAppBadge mark={appBadge(app).mark} placement="icon" />
+                      </span>
                       <span className="text-xs truncate max-w-full">{app.name}</span>
                     </button>
                   );
@@ -407,7 +460,7 @@ export function MvTopBar({
         <AccountSwitcher
           variant="header"
           className="ms-1"
-          onSelectAllInboxes={onSelectAllInboxes}
+          onSelectAllInboxes={selectAllInboxes}
           allInboxesSelected={allInboxesSelected}
         />
       </div>

@@ -1,8 +1,9 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { Calendar as CalendarIcon, CheckSquare, Layers } from "@/components/icons";
-import { cn } from "@/lib/utils";
+import { CalendarEvent, Layers, ListCheck } from "@/components/icons";
+import { cn } from "@/lib/cn";
+import { TermInfo } from "@/components/ui/term";
 import type { CalendarComponentType } from "@/lib/jmap/types";
 
 /**
@@ -18,9 +19,9 @@ export const CALENDAR_KIND_COMPONENTS: Record<CalendarKind, CalendarComponentTyp
   both: ["VEVENT", "VTODO"],
 };
 
-const KINDS: { kind: CalendarKind; icon: typeof CalendarIcon }[] = [
-  { kind: "events", icon: CalendarIcon },
-  { kind: "tasks", icon: CheckSquare },
+const KINDS: { kind: CalendarKind; icon: typeof CalendarEvent }[] = [
+  { kind: "events", icon: CalendarEvent },
+  { kind: "tasks", icon: ListCheck },
   { kind: "both", icon: Layers },
 ];
 
@@ -66,7 +67,7 @@ export function CalendarKindPicker({
           </button>
         ))}
       </div>
-      <p className="text-xs text-muted-foreground mt-1">{t("kind_hint")}</p>
+      <p className="text-xs text-muted-foreground mt-1">{t("kind_hint")} <TermInfo id="caldav" /></p>
     </div>
   );
 }

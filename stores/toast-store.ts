@@ -1,8 +1,34 @@
 import { create } from "zustand";
 import { Toast, ToastAction } from "@/components/ui/toast";
-import { generateUUID } from "@/lib/utils";
+import { generateUUID } from "@/lib/uuid";
 import { toastHooks } from "@/lib/plugin-hooks";
 import { recordNotification } from "@/stores/notification-center-store";
+import { announce } from "@/lib/announce";
+import { effectiveToastDuration } from "@/lib/toast-duration";
+
+/**
+ * What a screen reader hears when a toast appears: its title and message as
+ * one sentence. The toast container is not a live region itself (its buttons
+ * would be read too, and errors need the assertive region).
+ */
+export function toastAnnouncement(toast: Pick<Toast, "title" | "message" | "srHint">): string {
+  const sentence = (a: string, b: string | undefined) => {
+    const next = b?.trim();
+    if (!next) return a;
+    if (!a) return next;
+    return /[.!?…:]$/.test(a) ? `${a} ${next}` : `${a}. ${next}`;
+  };
+  return sentence(sentence(toast.title.trim(), toast.message), toast.srHint);
+}
+
+function replacedBy(next: Omit<Toast, "id">, shown: Toast): boolean {
+  if (next.group !== undefined) return shown.group === next.group;
+  const plain = (t: Omit<Toast, "id">) =>
+    t.group === undefined && t.progress === undefined && t.content === undefined && !t.onClick &&
+    !t.action && !t.secondaryAction && !t.tertiaryAction && !t.extraActions?.length;
+  return plain(next) && plain(shown) && shown.pluginId === next.pluginId &&
+    shown.type === next.type && shown.title === next.title && (shown.message ?? "") === (next.message ?? "");
+}
 
 interface ToastStore {
   toasts: Toast[];
@@ -25,18 +51,32 @@ export const useToastStore = create<ToastStore>((set, get) => ({
     const newToast: Toast = {
       ...toast,
       id,
-      duration: toast.duration ?? 5000,
+      // The "Notification duration" setting, for toasts with an action
+      // and errors (lib/toast-duration).
+      duration: effectiveToastDuration(toast),
     };
 
+    const replaced = get().toasts.filter((t) => replacedBy(toast, t));
     set((state) => ({
-      toasts: [...state.toasts, newToast],
+      toasts: [...state.toasts.filter((t) => !replaced.includes(t)), newToast],
     }));
-    void toastHooks.onToastShow.emit({
-      id, type: toast.type, title: toast.title, message: toast.message ?? "",
-    });
-    // Errors and warnings stay in the bell's list after the toast is gone.
+    for (const old of replaced) void toastHooks.onToastDismiss.emit({ id: old.id });
+    announce(toastAnnouncement(newToast), { assertive: toast.type === "error" });
+    // A plugin's notice (a toast with a body of its own) is that plugin's
+    // business: other plugins hear neither its title nor that it went.
+    if (toast.content === undefined) {
+      void toastHooks.onToastShow.emit({
+        id, type: toast.type, title: toast.title, message: toast.message ?? "",
+      });
+    }
+    // Errors and warnings stay in the bell's list after the toast is gone,
+    // with the plugin that asked for one.
     if (toast.type === "error" || toast.type === "warning") {
-      recordNotification({ level: toast.type, title: toast.title, body: toast.message ?? "" });
+      recordNotification({
+        level: toast.type, title: toast.title, body: toast.message ?? "",
+        ...(toast.path ? { path: toast.path } : {}),
+        ...(toast.pluginId ? { pluginId: toast.pluginId, pluginName: toast.pluginName ?? toast.pluginId } : {}),
+      });
     }
     return id;
   },
@@ -48,11 +88,12 @@ export const useToastStore = create<ToastStore>((set, get) => ({
   },
 
   removeToast: (id) => {
-    if (!get().toasts.some((t) => t.id === id)) return;
+    const gone = get().toasts.find((t) => t.id === id);
+    if (!gone) return;
     set((state) => ({
       toasts: state.toasts.filter((toast) => toast.id !== id),
     }));
-    void toastHooks.onToastDismiss.emit({ id });
+    if (gone.content === undefined) void toastHooks.onToastDismiss.emit({ id });
   },
 
   clearToasts: () => {
@@ -67,11 +108,21 @@ interface ToastOptions {
   tertiaryAction?: ToastAction;
   duration?: number;
   pauseOnHover?: boolean;
+  srHint?: string;
+  /** A plugin's toast: see Toast.pluginId. */
+  pluginId?: string;
+  pluginName?: string;
+  path?: string;
+  group?: string;
+  behind?: Toast["behind"];
+  cardId?: string;
+  revision?: number;
+  onLeave?: () => void;
 }
 
-function showToast(type: Toast["type"], title: string, options?: string | ToastOptions, defaultDuration?: number): void {
+function showToast(type: Toast["type"], title: string, options?: string | ToastOptions, defaultDuration?: number): string {
   const opts = typeof options === "string" ? { message: options } : options;
-  useToastStore.getState().addToast({
+  return useToastStore.getState().addToast({
     type,
     title,
     message: opts?.message,
@@ -80,6 +131,14 @@ function showToast(type: Toast["type"], title: string, options?: string | ToastO
     tertiaryAction: opts?.tertiaryAction,
     duration: opts?.duration ?? defaultDuration,
     pauseOnHover: opts?.pauseOnHover,
+    srHint: opts?.srHint,
+    ...(opts?.pluginId ? { pluginId: opts.pluginId, pluginName: opts.pluginName } : {}),
+    ...(opts?.path ? { path: opts.path } : {}),
+    group: opts?.group,
+    behind: opts?.behind,
+    cardId: opts?.cardId,
+    revision: opts?.revision,
+    onLeave: opts?.onLeave,
   });
 }
 

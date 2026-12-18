@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useEmailStore } from '../email-store';
 import { useSettingsStore } from '../settings-store';
-import type { Email, Mailbox, CollectionChanges, StateChange } from '@/lib/jmap/types';
+import type { Email, Mailbox, CollectionChanges } from '@/lib/jmap/types';
+import type { StateChange } from '@/lib/jmap/core/protocol';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
+import { makeClientDouble } from '@/lib/__tests__/helpers/client-double';
 
 /**
  * A push (StateChange) for the plain folder list is resolved with
@@ -77,11 +79,11 @@ function makeClient(overrides: Partial<ClientMocks> = {}): IJMAPClient & ClientM
     getTagCounts: vi.fn(async () => ({})),
     ...overrides,
   };
-  return {
+  return makeClientDouble({
     ...mocks,
     getAccountId: () => 'acc',
     getThreadEmails: vi.fn(async () => []),
-  } as unknown as IJMAPClient & ClientMocks;
+  }) as unknown as IJMAPClient & ClientMocks;
 }
 
 const push = (changed: StateChange['changed']): StateChange => ({ '@type': 'StateChange', changed });
@@ -162,6 +164,22 @@ describe('Email/changes delta sync', () => {
     expect(useEmailStore.getState().emailListSync?.state).toBe('s2');
   });
 
+  it('drops the "Draft" marker of a reply draft moved to Trash, which keeps $draft there (#1950)', async () => {
+    const trash = { ...inbox, id: 'trash', originalId: 'trash', name: 'Trash', role: 'trash' } as Mailbox;
+    useEmailStore.setState({ mailboxes: [inbox, trash], draftThreads: new Map([['d', 't-a']]) });
+    const client = makeClient({
+      getEmailChanges: vi.fn(async () => delta({ updated: ['d'] })),
+      getSomeEmails: vi.fn(async () => [
+        makeEmail('d', { threadId: 't-a', mailboxIds: { trash: true }, keywords: { $draft: true, $seen: true } }),
+      ]),
+    });
+
+    await useEmailStore.getState().handleStateChange(push({ acc: { Email: 's2' } }), client);
+
+    expect(client.getEmails).not.toHaveBeenCalled();
+    expect(useEmailStore.getState().draftThreads.size).toBe(0);
+  });
+
   it('falls back to the first-page refresh when new mail entered the folder', async () => {
     const fresh = makeEmail('new');
     const client = makeClient({
@@ -176,6 +194,33 @@ describe('Email/changes delta sync', () => {
     expect(useEmailStore.getState().emails.map((e) => e.id)).toEqual(['new', 'a', 'b', 'c']);
     // The refresh re-baselines the delta sync at the state it was read at.
     expect(useEmailStore.getState().emailListSync).toEqual({ state: 's2', accountId: 'acc', mailboxId: 'inbox' });
+  });
+
+  // A total of 0 beside the rows it was read with is a total the server did
+  // not give; it says nothing about mail past the page (#1364).
+  it('keeps paging when the refresh after new mail comes back without a total', async () => {
+    useEmailStore.setState({ totalEmails: 10, hasMoreEmails: true });
+    const client = makeClient({
+      getEmailChanges: vi.fn(async () => delta({ created: ['new'] })),
+      getSomeEmails: vi.fn(async () => [makeEmail('new')]),
+      getEmails: vi.fn(async () => ({ emails: [makeEmail('new'), makeEmail('a'), makeEmail('b')], hasMore: true, total: 0, state: 's2' })),
+    });
+
+    await useEmailStore.getState().handleStateChange(push({ acc: { Email: 's2' } }), client);
+
+    expect(useEmailStore.getState().emails.map((e) => e.id)).toEqual(['new', 'a', 'b']);
+    expect(useEmailStore.getState().hasMoreEmails).toBe(true);
+  });
+
+  it('keeps paging when a delta is applied to a list whose total is not known', async () => {
+    useEmailStore.setState({ totalEmails: 0, hasMoreEmails: true });
+    const client = makeClient({ getEmailChanges: vi.fn(async () => delta({ destroyed: ['c'] })) });
+
+    await useEmailStore.getState().handleStateChange(push({ acc: { Email: 's2' } }), client);
+
+    expect(client.getEmails).not.toHaveBeenCalled();
+    expect(useEmailStore.getState().emails.map((e) => e.id)).toEqual(['a', 'b']);
+    expect(useEmailStore.getState().hasMoreEmails).toBe(true);
   });
 
   it('falls back when the server cannot compute the delta', async () => {
@@ -292,6 +337,19 @@ describe('Mailbox/changes delta sync', () => {
     expect(client.getAllMailboxesWithState).not.toHaveBeenCalled();
   });
 
+  it('ignores the team notes folder, so writing a note refetches no folder tree', async () => {
+    const client = Object.assign(makeClient({
+      getMailboxChanges: vi.fn(async () => delta({ oldState: 'm1', newState: 'm2', updated: ['notes'] })),
+    }), { hiddenMailboxIds: (accountId?: string) => (accountId === 'acc' ? ['notes'] : []) });
+
+    await useEmailStore.getState().handleStateChange(push({ acc: { Mailbox: 'm2' } }), client);
+
+    expect(client.getMailboxesByIds).not.toHaveBeenCalled();
+    expect(client.getAllMailboxesWithState).not.toHaveBeenCalled();
+    expect(useEmailStore.getState().mailboxSyncStates).toEqual({ acc: 'm2' });
+    expect(useEmailStore.getState().mailboxes.map((m) => m.id)).toEqual(['inbox', 'sent']);
+  });
+
   it('refetches the whole tree when a folder was created or destroyed', async () => {
     const client = makeClient({
       getMailboxChanges: vi.fn(async () => delta({ oldState: 'm1', newState: 'm2', created: ['new'] })),
@@ -311,8 +369,8 @@ describe('Mailbox/changes delta sync', () => {
   });
 
   it('refetches with a client that cannot report changes (demo)', async () => {
-    const client = makeClient();
-    delete (client as Partial<ClientMocks>).getMailboxChanges;
+    // The demo answers Mailbox/changes with null: it keeps no change log.
+    const client = makeClient({ getMailboxChanges: vi.fn(async () => null) });
     await useEmailStore.getState().handleStateChange(push({ acc: { Mailbox: 'm2' } }), client);
     expect(client.getAllMailboxesWithState).toHaveBeenCalledTimes(1);
   });

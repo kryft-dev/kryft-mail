@@ -8,6 +8,7 @@
 
 import type { Disposable, InstalledPlugin, SlotName, PluginTier } from '../plugin-types';
 import type { SandboxInstance } from './host-bridge';
+import type { BundleSignature } from './protocol';
 
 export interface SlotOffer {
   name: SlotName;
@@ -23,6 +24,8 @@ export interface ActivePlugin {
   plugin: InstalledPlugin;
   /** Verified bundle source. Reused when spinning up slot iframes. */
   code: string;
+  /** For a privileged frame on the plugin origin (protocol.ts). */
+  codeSignatures?: BundleSignature[];
   /** Resolved execution tier. Slot iframes must use the SAME tier as the
    * background instance, so `PluginIframeSlot` reads it from here. */
   tier: PluginTier;

@@ -2,6 +2,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import React from 'react';
 import { EmailComposer } from '../email-composer';
+import { RequestNotSentError, RequestTimeoutError } from '@/lib/jmap/core/errors';
 
 // ─── Heavy component mocks (mirrors reply-addressing.test.tsx) ────────────────
 
@@ -145,6 +146,7 @@ vi.mock('@/lib/plugin-hooks', () => ({
   identityHooks: {
     onSignatureRender: { size: 0, transform: async (value: unknown) => value },
     onIdentitySelect: { size: 0, emit: async () => {} },
+    onSelectReplyIdentity: { size: 0 },
   },
   templateHooks: {
     onTemplateRender: { size: 0, transform: async (value: unknown) => value },
@@ -170,13 +172,13 @@ vi.mock('@/lib/plugin-hooks', () => ({
 vi.mock('@/lib/email-sanitization', () => ({
   sanitizeSignatureHtml: (v: string) => v,
   sanitizeEmailHtml: (v: string) => v,
-  parseHtmlSafely: (html: string) => new DOMParser().parseFromString(html, 'text/html'),
 }));
 
 vi.mock('@/lib/email-threading', () => ({
   computeReplyThreadingHeaders: () => ({ inReplyTo: [], references: [] }),
 }));
-vi.mock('@/lib/signature-utils', () => ({
+vi.mock('@/lib/signature-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/signature-utils')>()),
   appendPlainTextSignature: (body: string) => body,
   getPlainTextSignature: () => '',
 }));
@@ -222,6 +224,22 @@ describe('composer send errors', () => {
 
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(toastError).toHaveBeenCalledWith('send_failed', { message: 'send_offline' });
+  });
+
+  it('says a send that never got a connection to the server failed, and one that timed out on the way may have gone', async () => {
+    const notSent = new RequestNotSentError(30_000);
+    const { unmount } = render(<EmailComposer initialData={DRAFT} onSend={vi.fn().mockRejectedValue(notSent)} />);
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    // The translated "server isn't answering", not the error's English text.
+    expect(toastError).toHaveBeenCalledWith('send_failed', { message: 'server_not_answering' });
+    unmount();
+
+    toastError.mockClear();
+    render(<EmailComposer initialData={DRAFT} onSend={vi.fn().mockRejectedValue(new RequestTimeoutError(30_000))} />);
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(toastError.mock.calls[0][0]).toBe('send_timeout');
   });
 
   it('puts the server\'s message under a plain title', async () => {

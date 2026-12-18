@@ -27,7 +27,8 @@ import {
   CROSS_VIEW_BY_ID,
   type Mailbox,
 } from '@/lib/jmap/types';
-import type { CalendarViewMode } from '@/stores/calendar-store';
+import type { CalendarViewMode } from '@/stores/calendar/types';
+import { splitScopedId } from '@/lib/jmap/scoped-ids';
 
 /** Sentinel mailbox id for the virtual "Scheduled" view (see the mail page). */
 export const SCHEDULED_MAILBOX_ID = '__scheduled__';
@@ -136,14 +137,27 @@ const ALIASED_ROLES = new Set(['inbox', 'sent', 'drafts', 'trash', 'archive', 'j
  * login by its cookie slot instead - what a push notification knows.
  */
 export type MailDeepLink =
-  | { kind: 'folder'; ref: string; accountId?: string; slot?: number }
-  | { kind: 'message'; id: string; accountId?: string; slot?: number; fullscreen?: boolean }
-  | { kind: 'thread'; id: string; accountId?: string; slot?: number };
+  | { kind: 'folder'; ref: string; accountId?: string; slot?: number; ownerAccountId?: string }
+  | {
+    kind: 'message'; id: string; accountId?: string; slot?: number; fullscreen?: boolean; ownerAccountId?: string; reply?: boolean;
+    /** A team note in the message's conversation to show (a mention's notification). */
+    note?: string;
+  }
+  | { kind: 'thread'; id: string; accountId?: string; slot?: number; ownerAccountId?: string };
 
 export interface MailLinkState {
   mailboxId: string | null;
   emailId: string | null;
   threadId: string | null;
+  /**
+   * The JMAP account a linked message or conversation lives in, when it is not
+   * the login's own: email ids repeat across accounts (#1351).
+   */
+  ownerAccountId?: string | null;
+  /** The login (AccountEntry.id) reaching it. */
+  loginId?: string | null;
+  /** Open a message link alone, without sidebar and list. */
+  fullscreen?: boolean;
 }
 
 /**
@@ -155,12 +169,25 @@ export function buildFolderRef(mailboxId: string, mailboxes: Mailbox[] = []): st
   if (virtual) return virtual;
 
   const mailbox = mailboxes.find((m) => m.id === mailboxId);
-  // Shared folders carry another account's copy of a role (two "inbox" roles
-  // in one list), so only the account's own folders may claim the role alias.
-  if (mailbox?.role && ALIASED_ROLES.has(mailbox.role) && !mailbox.isShared) {
+  // A folder of a shared account goes by its role or bare id within that
+  // account; `folderOwner` adds the account to the address.
+  const owner = folderOwner(mailboxId, mailboxes);
+  if (mailbox?.role && ALIASED_ROLES.has(mailbox.role) && (!mailbox.isShared || owner)) {
     return mailbox.role;
   }
+  if (owner) return mailbox?.originalId ?? splitScopedId(mailboxId)?.id ?? mailboxId;
   return mailboxId;
+}
+
+/**
+ * The shared account a folder belongs to, for `?owner=` in its address, so a
+ * shared Inbox reads `/mail/folder/inbox?owner=<account>` instead of its
+ * scoped id. Null for the login's own folders.
+ */
+export function folderOwner(mailboxId: string, mailboxes: Mailbox[] = []): string | null {
+  const mailbox = mailboxes.find((m) => m.id === mailboxId);
+  if (!mailbox?.isShared) return null;
+  return mailbox.accountId ?? splitScopedId(mailboxId)?.accountId ?? null;
 }
 
 /**
@@ -170,8 +197,18 @@ export function buildFolderRef(mailboxId: string, mailboxes: Mailbox[] = []): st
  * Exact ids are checked before aliases so a custom folder whose id happens to
  * read like an alias still resolves to itself.
  */
-export function resolveFolderRef(ref: string, mailboxes: Mailbox[] = []): string | null {
+export function resolveFolderRef(ref: string, mailboxes: Mailbox[] = [], ownerAccountId?: string): string | null {
   const decoded = decodeSegment(ref);
+
+  if (ownerAccountId) {
+    const owned = mailboxes.filter((mailbox) => mailbox.accountId === ownerAccountId);
+    const exact = owned.find((mailbox) => mailbox.id === decoded)
+      ?? owned.find((mailbox) => mailbox.originalId === decoded);
+    if (exact) return exact.id;
+    return ALIASED_ROLES.has(decoded)
+      ? owned.find((mailbox) => mailbox.role === decoded)?.id ?? null
+      : null;
+  }
 
   if (mailboxes.some((m) => m.id === decoded)) return decoded;
 
@@ -227,19 +264,51 @@ export function isFolderLinkOpen(mailboxId: string, view: OpenFolderView): boole
  * thread is what the user is looking at.
  */
 export function buildMailPath(state: MailLinkState, mailboxes: Mailbox[] = []): string {
-  if (state.threadId) return `/mail/thread/${encodeSegment(state.threadId)}`;
-  if (state.emailId) return `/mail/message/${encodeSegment(state.emailId)}`;
-  if (state.mailboxId) return `/mail/folder/${encodeSegment(buildFolderRef(state.mailboxId, mailboxes))}`;
+  const query = (fullscreen: boolean) => {
+    const params = new URLSearchParams();
+    if (state.loginId) params.set('account', state.loginId);
+    if (state.ownerAccountId) params.set('owner', state.ownerAccountId);
+    if (fullscreen) params.set('view', 'fullscreen');
+    const qs = params.toString();
+    return qs ? `?${qs}` : '';
+  };
+  if (state.threadId) return `/mail/thread/${encodeSegment(state.threadId)}${query(false)}`;
+  if (state.emailId) return `/mail/message/${encodeSegment(state.emailId)}${query(!!state.fullscreen)}`;
+  if (state.mailboxId) {
+    const params = new URLSearchParams();
+    if (state.loginId) params.set('account', state.loginId);
+    const owner = folderOwner(state.mailboxId, mailboxes);
+    if (owner) params.set('owner', owner);
+    const qs = params.toString();
+    return `/mail/folder/${encodeSegment(buildFolderRef(state.mailboxId, mailboxes))}${qs ? `?${qs}` : ''}`;
+  }
   return '/mail';
 }
 
+export function mailDeepLinkPath(link: MailDeepLink): string {
+  const params = new URLSearchParams();
+  if ('accountId' in link && link.accountId) params.set('account', link.accountId);
+  if (link.slot !== undefined) params.set('slot', String(link.slot));
+  if (link.ownerAccountId) params.set('owner', link.ownerAccountId);
+  if (link.kind === 'message') {
+    if (link.fullscreen) params.set('view', 'fullscreen');
+    if (link.reply) params.set('reply', '1');
+    if (link.note) params.set('note', link.note);
+  }
+  const query = params.toString();
+  const segment = link.kind === 'folder' ? link.ref : link.id;
+  return `/mail/${link.kind}/${encodeSegment(segment)}${query ? `?${query}` : ''}`;
+}
+
 /**
- * Whether a real browser path (any mount or locale prefix) opens a folder
- * link, `/mail/folder/<ref>`. Read before the shell renders, when only the
- * address bar can tell a reload of a folder from a plain visit to the app.
+ * The folder reference of a real browser path (any mount or locale prefix)
+ * that opens a folder link, `/mail/folder/<ref>`, or null for any other path.
+ * Read before the shell renders, when only the address bar can tell a reload
+ * of a folder from a plain visit to the app. Still encoded: pass it to
+ * `resolveFolderRef`.
  */
-export function pathNamesMailFolder(pathname: string): boolean {
-  return /(?:^|\/)mail\/folder\/[^/]+/.test(pathname);
+export function mailFolderRefFromPath(pathname: string): string | null {
+  return /(?:^|\/)mail\/folder\/([^/]+)/.exec(pathname)?.[1] ?? null;
 }
 
 /**
@@ -259,14 +328,20 @@ export function parseMailPath(
   // a mail dragged out into a new browser tab opens as. The Pro shell always
   // opens message links as fullscreen email tabs and ignores the flag.
   const fullscreen = search?.get('view') === 'fullscreen' || undefined;
+  const ownerAccountId = search?.get('owner') || undefined;
+  // `?reply=1`, a notification's Reply: opens the reply composer once. Only
+  // opens it: nothing a link says can send or change mail.
+  const reply = search?.get('reply') === '1' || undefined;
+  // `?note=<id>`, a mention's notification: the conversation opens at that note.
+  const note = search?.get('note') || undefined;
   const [kind, value] = segments;
 
   if (kind && value) {
     const id = decodeSegment(value);
     if (id) {
-      if (kind === 'message') return { kind: 'message', id, accountId, slot, fullscreen };
-      if (kind === 'thread') return { kind: 'thread', id, accountId, slot };
-      if (kind === 'folder') return { kind: 'folder', ref: id, accountId, slot };
+      if (kind === 'message') return { kind: 'message', id, accountId, slot, fullscreen, ownerAccountId, ...(reply ? { reply } : {}), ...(note ? { note } : {}) };
+      if (kind === 'thread') return { kind: 'thread', id, accountId, slot, ownerAccountId };
+      if (kind === 'folder') return { kind: 'folder', ref: id, accountId, slot, ownerAccountId };
     }
   }
 
@@ -314,6 +389,25 @@ export function parseLinkDate(value: string): Date | null {
   // Rejects impossible dates that Date silently rolls over (2026-02-31).
   if (date.getMonth() !== Number(m) - 1 || date.getDate() !== Number(d)) return null;
   return date;
+}
+
+/**
+ * What a link to an open event carries: the id its server knows it by, which
+ * the link reads back with CalendarEvent/get. The calendar's own ids are not
+ * that id. An occurrence the browser expanded is `<series id>:<recurrence id>`,
+ * which no server has, so after a save the link said the event was no longer
+ * available; it links to its series. A login's or a shared calendar's prefix
+ * comes off too, with the login named when it isn't the active one.
+ */
+export function calendarEventLinkState(
+  event: { id: string; originalId?: string; accountId?: string; localAccountId?: string },
+  activeLogin?: string | null,
+): Pick<CalendarLinkState, 'eventId' | 'accountId' | 'login'> {
+  return {
+    eventId: event.originalId || event.id,
+    accountId: event.accountId ?? null,
+    login: event.localAccountId && activeLogin && event.localAccountId !== activeLogin ? event.localAccountId : null,
+  };
 }
 
 export function buildCalendarPath(state: CalendarLinkState): string {
@@ -425,6 +519,12 @@ export interface FilesDeepLink {
   path: string;
   /** File name to preview once the folder has loaded, if the link named one. */
   preview?: string;
+  /**
+   * A node of a drive shared with the user, or a page of such a drive, by the
+   * id the Files store lists it under ("<owner>:<id>"). It has no path under
+   * the user's own root; the Files app opens where it is listed instead.
+   */
+  shared?: string;
 }
 
 export function buildFilesPath(currentPath: string, preview?: string | null): string {
@@ -433,14 +533,25 @@ export function buildFilesPath(currentPath: string, preview?: string | null): st
   return preview ? `${base}?preview=${encodeURIComponent(preview)}` : base;
 }
 
+/** The query of a link into a shared drive (see FilesDeepLink.shared), leading `?` included. */
+export function sharedFilesSearch(id: string, preview?: string | null): string {
+  const query = `?shared=${encodeURIComponent(id)}`;
+  return preview ? `${query}&preview=${encodeURIComponent(preview)}` : query;
+}
+
+export function buildSharedFilesPath(id: string, preview?: string | null): string {
+  return `/files${sharedFilesSearch(id, preview)}`;
+}
+
 export function parseFilesPath(
   segments: string[] = [],
   search?: URLSearchParams,
 ): FilesDeepLink | null {
   const parts = segments.map(decodeSegment).filter(Boolean);
   const preview = search?.get('preview') ?? undefined;
-  if (parts.length === 0 && !preview) return null;
-  return { path: `/${parts.join('/')}`, preview };
+  const shared = search?.get('shared') || undefined;
+  if (parts.length === 0 && !preview && !shared) return null;
+  return { path: `/${parts.join('/')}`, preview, ...(shared ? { shared } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -474,7 +585,7 @@ export function parseSettingsSection(segments: string[] = []): string | null {
 // Surface routing (shared by the Pro shell and the login round-trip)
 // ---------------------------------------------------------------------------
 
-export type AppSurface = 'mail' | 'calendar' | 'contacts' | 'files' | 'settings';
+export type AppSurface = 'mail' | 'calendar' | 'tasks' | 'contacts' | 'files' | 'settings';
 
 /**
  * Which surface an app-relative path belongs to, plus the segments after it.
@@ -504,6 +615,7 @@ export function matchSurface(
   const [head, ...rest] = parts;
   if (head === 'mail') return { surface: 'mail', segments: rest };
   if (head === 'calendar') return { surface: 'calendar', segments: rest };
+  if (head === 'tasks') return { surface: 'tasks', segments: rest };
   if (head === 'contacts') return { surface: 'contacts', segments: rest };
   if (head === 'files') return { surface: 'files', segments: rest };
   if (head === 'settings') return { surface: 'settings', segments: rest };

@@ -105,3 +105,52 @@ describe('shared-account capabilities (#1239)', () => {
     expect(accountIds).toEqual(['me']);
   });
 });
+
+describe('a shared account whose shares hold no contacts or files', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  // Stalwart lists contacts and files on an account that shared only a
+  // calendar and a mail folder, then refuses the account for them with
+  // `accountNotSupportedByMethod`.
+  const SERVERS = [
+    ['Stalwart 1.0', { type: 'accountNotSupportedByMethod', description: 'The accountId given corresponds to a valid account, but the account does not support this method or data type.' }],
+  ] as const;
+  let refusal: { type: string; description: string } = SERVERS[0][1];
+  const refusing = (accountId: string, method: string, own: unknown) => vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const [[name, args, id]] = JSON.parse((init as RequestInit).body as string).methodCalls;
+    if (args.accountId === accountId) {
+      return mockFetchResponse(200, { methodResponses: [['error', refusal, id]] });
+    }
+    if (name === method) return mockFetchResponse(200, { methodResponses: [[name, own, id]] });
+    return mockFetchResponse(200, { methodResponses: [[name, { ids: [], list: [] }, id]] });
+  });
+
+  async function client() {
+    return connect([MAIL, CONTACTS, CALENDARS, FILENODE], {
+      me: { name: 'me', isPersonal: true, accountCapabilities: { [MAIL]: {}, [CONTACTS]: {}, [CALENDARS]: {}, [FILENODE]: {} } },
+      d: { name: 'userd', isPersonal: false, accountCapabilities: { [MAIL]: {}, [CONTACTS]: {}, [CALENDARS]: {}, [FILENODE]: {} } },
+    });
+  }
+
+  it.each(SERVERS)('lists the own address books and contacts without an error on %s', async (_server, answer) => {
+    refusal = answer;
+    const jmap = await client();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    refusing('d', 'AddressBook/get', { list: [{ id: 'b1', name: 'Personal' }] });
+    await expect(jmap.getAllAddressBooks()).resolves.toMatchObject([{ id: 'b1' }]);
+    await expect(jmap.getAllContacts()).resolves.toEqual([]);
+    await expect(jmap.searchContacts('ann')).resolves.toEqual([]);
+    expect(logged).not.toHaveBeenCalled();
+  });
+
+  it.each(SERVERS)('lists the own files without an error on %s', async (_server, answer) => {
+    refusal = answer;
+    const jmap = await client();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    refusing('d', 'FileNode/query', { ids: [] });
+    await expect(jmap.listAllFileNodesAcrossAccounts()).resolves.toEqual([]);
+    expect(logged).not.toHaveBeenCalled();
+  });
+});

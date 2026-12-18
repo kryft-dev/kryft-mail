@@ -1,98 +1,67 @@
 "use client";
 
-import { useMemo, useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
+import { useMemo, useRef, useState, useCallback, useEffect, useLayoutEffect } from "react";
 import { useTranslations } from "next-intl";
 import { useDisplayDateFormatter } from "@/hooks/use-display-date-formatter";
-import {
-  startOfWeek, format, isSameDay, eachDayOfInterval,
-} from "date-fns";
-import { cn } from "@/lib/utils";
-import { EventCard } from "./event-card";
-import { QuickEventInput } from "./quick-event-input";
-import { CalendarTaskChip } from "./task-chip";
-import { AllHoursToggle, HiddenEventsIndicator } from "./display-hours-controls";
-import { groupTasksByDueDay } from "@/lib/calendar-tasks";
-import { buildTimedFullDayWeekSegments, buildWeekSegmentsRaw, formatSnapTime, getEventDayBounds, getPrimaryCalendarId, isTimedEventFullDayOnDate, layoutOverlappingEvents, packWeekSegments } from "@/lib/calendar-utils";
-import { clipToDisplayHours, indexOfDayOnOrAfter, partitionByDisplayHours, remapSegmentsToShownDays, resolveWorkingDays } from "@/lib/calendar-display-range";
-import { displayNow, isDisplayToday } from "@/lib/timezone";
-import type { CalendarEvent, Calendar, CalendarTask } from "@/lib/jmap/types";
+import { format, isSameDay, eachDayOfInterval, startOfWeek } from "date-fns";
+import { cn } from "@/lib/cn";
 import { useSettingsStore } from "@/stores/settings-store";
+import { EventCard } from "./event-card";
+import { CalendarTaskChip } from "./task-chip";
+import { AllHoursToggle } from "./display-hours-controls";
+import { getPrimaryCalendarId } from "@/lib/calendar-utils";
+import { useWeekDays, useAllDayLayout } from "./use-week-layout";
+import { isDisplayToday } from "@/lib/timezone";
 import { useDisplayHours } from "@/hooks/use-display-hours";
-import { useTimeGridInteractions } from "@/hooks/use-time-grid-interactions";
-import { useScrollWindow, getScrollStart, setScrollStart, scrollToStart } from "@/hooks/use-scroll-window";
-import { dayKey, type ScrollWindowViewProps } from "@/lib/calendar-scroll-window";
-import type { PendingEventPreview } from "./event-modal";
-import { readableTextOn } from "@/lib/color-transform";
+import { useTimeGridFocus } from "@/hooks/use-time-grid-focus";
+import { isInMonthRange, useMonthRangeSelect } from "@/hooks/use-month-range-select";
+import { dayKey } from "@/lib/calendar-scroll-window";
 import { PluginDayLabel } from "./plugin-day-label";
+import { useCvdColor } from "@/hooks/use-cvd-color";
+import { ChevronDown, ChevronUp } from "@/components/icons";
+import { indexOfDayOnOrAfter } from "@/lib/calendar-display-range";
+import { TimeGrid } from "@/components/calendar/time-grid-body";
+import { useTimeGridWidth, useTimeGridScroll } from "@/components/calendar/use-time-grid-scroll";
+import { setScrollStart } from "@/hooks/use-scroll-window";
+import { type TimeGridProps, useGridDays } from "@/components/calendar/use-grid-days";
 
-interface CalendarWeekViewProps extends ScrollWindowViewProps {
-  selectedDate: Date;
-  events: CalendarEvent[];
-  calendars: Calendar[];
+interface CalendarWeekViewProps extends TimeGridProps {
   onSelectDate: (date: Date) => void;
   /** Open a day in the day view (clicking its date in the header). */
   onOpenDay?: (date: Date) => void;
-  onSelectEvent: (event: CalendarEvent, anchorRect: DOMRect) => void;
-  onHoverEvent?: (event: CalendarEvent, anchorRect: DOMRect) => void;
-  onHoverLeave?: () => void;
-  onContextMenuEvent?: (e: React.MouseEvent, event: CalendarEvent) => void;
-  onContextMenuEmpty?: (e: React.MouseEvent, date: Date, hour?: number, allDayArea?: boolean) => void;
-  onCreateAtTime: (date: Date, endDate?: Date) => void;
+  /** A click on a day in the all-day row: a new all-day event there. */
+  onCreateAllDay?: (date: Date) => void;
+  /** The first and last selected days, both inclusive. */
+  onCreateRange?: (start: Date, end: Date) => void;
   firstDayOfWeek?: number;
-  timeFormat?: "12h" | "24h";
-  isMobile?: boolean;
-  pendingPreview?: PendingEventPreview | null;
-  tasks?: CalendarTask[];
-  onToggleTaskComplete?: (task: CalendarTask) => void;
-  onSelectTask?: (task: CalendarTask) => void;
-  /** The user's calendar addresses, to mark events they declined (#1110). */
-  currentUserEmails?: string[];
 }
 
-const HOUR_HEIGHT = 60;
-const HOURS = Array.from({ length: 24 }, (_, i) => i);
+const MIN_WEEK_HOUR_HEIGHT = 60;
 const MOBILE_COL_WIDTH = 120;
+/**
+ * A pane narrower than this shows three days a page, unless the user asked
+ * for the whole week: seven columns there turned overlapping events into
+ * 30px slivers (pim-p3-13). A 1280px window with the sidebar open leaves
+ * about 970px, which still fits the whole week.
+ */
+const COMPACT_WEEK_BELOW = 900;
+const COMPACT_WEEK_DAYS = 3;
 const MIN_COL_WIDTH = 80;
 
-export function CalendarWeekView({
-  selectedDate,
-  focus,
-  events,
-  calendars,
-  rangeStart,
-  rangeEnd,
-  windowKey,
-  onExtendStart,
-  onExtendEnd,
-  isLoading = false,
-  onVisibleDateChange,
-  onSelectDate,
-  onOpenDay,
-  onSelectEvent,
-  onHoverEvent,
-  onHoverLeave,
-  onContextMenuEvent,
-  onContextMenuEmpty,
-  onCreateAtTime,
-  firstDayOfWeek = 1,
-  timeFormat = "24h",
-  isMobile,
-  pendingPreview,
-  tasks,
-  onToggleTaskComplete,
-  onSelectTask,
-  currentUserEmails,
-}: CalendarWeekViewProps) {
+function useWeekGrid(props: CalendarWeekViewProps) {
+  const {
+    selectedDate, focus, events, rangeStart, rangeEnd, firstDayOfWeek = 1, isMobile, revealAt,
+    onCreateAtTime, onCreateAllDay, onCreateRange, onContextMenuEmpty,
+  } = props;
   const t = useTranslations("calendar");
+  const tCal = useTranslations("ux_p3_pim_cal");
+  const paint = useCvdColor();
   // Grid days / event dates are display dates (local fields = wall-clock in
   // the user's zone); the app-wide formatter would shift them again (#755).
   const intlFormatter = useDisplayDateFormatter();
-  // One scroll container for both axes (#759): the strip scrolls sideways,
-  // the hours scroll down, and the sticky header rows and hour gutter stay
-  // put. (A nested vertical scroller would capture the gutter's stickiness.)
   const rootRef = useRef<HTMLDivElement>(null);
-  const startSentinelRef = useRef<HTMLDivElement>(null);
-  const endSentinelRef = useRef<HTMLDivElement>(null);
+  // The sticky date header (and all-day row): the hour rows fill what is left.
+  const headerRef = useRef<HTMLDivElement>(null);
   const weekStart = (firstDayOfWeek === 0 ? 0 : firstDayOfWeek === 6 ? 6 : 1) as 0 | 1 | 6;
   const gutterWidth = isMobile ? 40 : 56;
 
@@ -103,139 +72,47 @@ export function CalendarWeekView({
     () => eachDayOfInterval({ start: rangeStart, end: rangeEnd }),
     [rangeStart, rangeEnd],
   );
-  const hideNonWorkingDays = useSettingsStore((s) => s.calendarHideNonWorkingDays);
-  const workingDaysSetting = useSettingsStore((s) => s.calendarWorkingDays);
-  const workingDays = useMemo(
-    () => resolveWorkingDays(hideNonWorkingDays, workingDaysSetting),
-    [hideNonWorkingDays, workingDaysSetting],
-  );
-  const { days, shownIndexByDay } = useMemo(() => {
-    if (!workingDays) return { days: allDays, shownIndexByDay: null };
-    const shown: Date[] = [];
-    const indices = allDays.map((day) => {
-      if (!workingDays.has(day.getDay())) return -1;
-      shown.push(day);
-      return shown.length - 1;
-    });
-    return shown.length > 0 ? { days: shown, shownIndexByDay: indices } : { days: allDays, shownIndexByDay: null };
-  }, [allDays, workingDays]);
+  const { days, shownIndexByDay, columnsPerWeek } = useWeekDays(allDays);
   const colCount = days.length;
-  const columnsPerWeek = shownIndexByDay && workingDays ? workingDays.size : 7;
-
+  const allDaysWhenNarrow = useSettingsStore((s) => s.calendarNarrowWeekAllDays);
   const measureColWidth = useCallback((root: HTMLElement | null) => {
     if (isMobile || !root) return MOBILE_COL_WIDTH;
-    return Math.max(MIN_COL_WIDTH, Math.floor((root.clientWidth - gutterWidth) / columnsPerWeek));
-  }, [isMobile, gutterWidth, columnsPerWeek]);
-  const [colWidth, setColWidth] = useState(MOBILE_COL_WIDTH);
-  const [viewportWidth, setViewportWidth] = useState(0);
+    const perPage = !allDaysWhenNarrow && root.clientWidth < COMPACT_WEEK_BELOW && columnsPerWeek > COMPACT_WEEK_DAYS ? COMPACT_WEEK_DAYS : columnsPerWeek;
+    // Not rounded down: the pixels left over showed a sliver of next Monday at the edge.
+    return Math.max(MIN_COL_WIDTH, (root.clientWidth - gutterWidth) / perPage);
+  }, [isMobile, gutterWidth, columnsPerWeek, allDaysWhenNarrow]);
   // First day in view, reported by the scroll handler below (#1293)
   const [visibleDayKey, setVisibleDayKey] = useState<string | null>(null);
-  useLayoutEffect(() => {
-    const root = rootRef.current;
-    if (!root) return;
-    const measure = () => {
-      setColWidth(measureColWidth(root));
-      setViewportWidth(Math.max(0, root.clientWidth - gutterWidth));
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(root);
-    return () => observer.disconnect();
-  }, [measureColWidth, gutterWidth]);
-
-  // Every scroll offset is computed with the column width that is rendered.
-  // When that width changes (first measurement, resize) keep the same day at
-  // the start.
-  const renderedColWidthRef = useRef<number | null>(null);
-  useLayoutEffect(() => {
-    const root = rootRef.current;
-    const prev = renderedColWidthRef.current;
-    renderedColWidthRef.current = colWidth;
-    if (!root || prev === null || prev === colWidth) return;
-    setScrollStart(root, "horizontal", Math.round(getScrollStart(root, "horizontal") / prev) * colWidth);
-  }, [colWidth]);
-
+  const { colWidth, keeper, viewportWidth } = useTimeGridWidth(
+    rootRef, MOBILE_COL_WIDTH, gutterWidth, measureColWidth,
+  );
+  // A narrow pane (not a phone, which has its own strip): three days a page.
+  const narrowPane = !isMobile && viewportWidth > 0 && viewportWidth + gutterWidth < COMPACT_WEEK_BELOW;
+  const canCompact = narrowPane && columnsPerWeek > COMPACT_WEEK_DAYS;
+  const compact = canCompact && !allDaysWhenNarrow;
+  const columnsPerPage = compact ? COMPACT_WEEK_DAYS : columnsPerWeek;
   const stripWidth = gutterWidth + colCount * colWidth;
+  // Every column on screen (free scrolling off, or a week that fits): there is
+  // nothing to scroll sideways. The fractional column width still rounded the
+  // strip a pixel past the pane, which put up a horizontal scrollbar on
+  // Windows and took its height from the hours.
+  const fitsPane = !isMobile && viewportWidth > 0 && colCount <= columnsPerPage
+    && stripWidth <= viewportWidth + gutterWidth + 1;
   const columnsStyle = { gridTemplateColumns: `repeat(${colCount}, ${colWidth}px)` };
-
-  const calendarMap = useMemo(() => {
-    const map = new Map<string, Calendar>();
-    calendars.forEach((c) => map.set(c.id, c));
-    return map;
-  }, [calendars]);
-
-  const timedEvents = useMemo(() => {
-    const timed: Map<string, CalendarEvent[]> = new Map();
-
-    events.forEach((ev) => {
-      try {
-        const { startDay, endDay } = getEventDayBounds(ev);
-
-        const cursor = new Date(startDay);
-        while (cursor <= endDay) {
-          const key = format(cursor, "yyyy-MM-dd");
-          if (!ev.showWithoutTime && !isTimedEventFullDayOnDate(ev, cursor)) {
-            const arr = timed.get(key) || [];
-            arr.push(ev);
-            timed.set(key, arr);
-          }
-          cursor.setDate(cursor.getDate() + 1);
-        }
-      } catch { /* skip invalid dates */ }
-    });
-    return timed;
-  }, [events]);
-
+  const { calendarMap, eventsByDay, tasksByDay } = useGridDays(props, days);
   const {
-    hours, canToggle: canToggleHours, configured: configuredHours, showAllHours, toggleAllHours, revealMinutes,
-  } = useDisplayHours({ scrollRef: rootRef, hourHeight: HOUR_HEIGHT });
-  const firstHour = hours.startMinutes / 60;
-  const visibleHours = HOURS.slice(firstHour, hours.endMinutes / 60);
-  const gridHeight = visibleHours.length * HOUR_HEIGHT;
+    hours, hourHeight, canToggle: canToggleHours, configured: configuredHours, showAllHours, toggleAllHours, revealMinutes,
+  } = useDisplayHours({ scrollRef: rootRef, headerRef, minHourHeight: MIN_WEEK_HOUR_HEIGHT, revealAt, isHidden: keeper.isHidden });
 
-  // Column layouts are the costly part of a render; with months of columns
-  // they must not be redone on every scroll-driven re-render.
-  const layoutByDay = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof partitionByDisplayHours> & { layouts: ReturnType<typeof layoutOverlappingEvents> }>();
-    for (const day of days) {
-      const key = format(day, "yyyy-MM-dd");
-      const partition = partitionByDisplayHours(timedEvents.get(key) || [], day, hours);
-      map.set(key, { ...partition, layouts: layoutOverlappingEvents(partition.visible, day) });
-    }
-    return map;
-  }, [days, timedEvents, hours]);
+  const focusIndex = useMemo(() => {
+    const target = isMobile || compact ? focus.date : startOfWeek(focus.date, { weekStartsOn: weekStart });
+    return indexOfDayOnOrAfter(days, target);
+  }, [days, isMobile, compact, focus.date, weekStart]);
+  const { handleStripScroll, startSentinelRef, endSentinelRef } = useTimeGridScroll({
+    ...props, rootRef, days, colWidth, keeper, focusIndex, onVisibleKey: setVisibleDayKey,
+  });
 
-  // Built over the consecutive days and then moved onto the drawn columns,
-  // so an event across a hidden weekend still spans Friday to Monday.
-  const allDaySegments = useMemo(() => {
-    const explicitAllDay = buildWeekSegmentsRaw(
-      events.filter((event) => event.showWithoutTime),
-      allDays,
-    );
-    const timedFullDay = buildTimedFullDayWeekSegments(
-      events.filter((event) => !event.showWithoutTime),
-      allDays,
-    );
-    const segments = [...explicitAllDay, ...timedFullDay];
-
-    return packWeekSegments(shownIndexByDay ? remapSegmentsToShownDays(segments, shownIndexByDay) : segments);
-  }, [events, allDays, shownIndexByDay]);
-
-  const tasksByDay = useMemo(() => groupTasksByDueDay(tasks), [tasks]);
-
-  // Tasks stack under the events of their own day rather than globally (#1107, #1270)
-  const dayEventRows = useMemo(() => {
-    return days.map((_, dayIndex) =>
-      allDaySegments.reduce(
-        (rows, segment) =>
-          dayIndex >= segment.startIndex && dayIndex < segment.startIndex + segment.span
-            ? Math.max(rows, segment.row + 1)
-            : rows,
-        0,
-      )
-    );
-  }, [days, allDaySegments]);
+  const { allDaySegments, dayEventRows } = useAllDayLayout(events, allDays, days, shownIndexByDay);
 
   // The strip holds weeks to months of days (#759), but the all-day area is
   // sized from the columns in view: a crowded day in another week must not
@@ -244,10 +121,29 @@ export function CalendarWeekView({
   const visibleStartIndex = useMemo(() => {
     const tracked = visibleDayKey ? days.findIndex((d) => dayKey(d) === visibleDayKey) : -1;
     if (tracked >= 0) return tracked;
-    const target = isMobile ? focus.date : startOfWeek(focus.date, { weekStartsOn: weekStart });
-    return indexOfDayOnOrAfter(days, target);
-  }, [visibleDayKey, days, isMobile, focus.date, weekStart]);
-  const visibleColumns = isMobile ? Math.max(1, Math.ceil(viewportWidth / colWidth)) : columnsPerWeek;
+    return focusIndex;
+  }, [visibleDayKey, days, focusIndex]);
+  const visibleColumns = isMobile ? Math.max(1, Math.ceil(viewportWidth / colWidth)) : columnsPerPage;
+
+  // Three days a page start at the day in focus. Once the whole week fits
+  // again (the editor beside it closed, the window widened), it starts at the
+  // week's first day again, not at whatever day was first in the pages.
+  const wasCompact = useRef(compact);
+  useLayoutEffect(() => {
+    const ended = wasCompact.current && !compact;
+    wasCompact.current = compact;
+    const root = rootRef.current;
+    const first = days[visibleStartIndex];
+    if (!ended || !root || !first || isMobile) return;
+    const index = indexOfDayOnOrAfter(days, startOfWeek(first, { weekStartsOn: weekStart }));
+    setScrollStart(root, "horizontal", index * colWidth);
+    setVisibleDayKey(days[index] ? dayKey(days[index]) : null);
+  }, [compact, days, visibleStartIndex, weekStart, colWidth, isMobile]);
+  // The title names the days on screen: three while compact.
+  const { onVisibleSpanChange } = props;
+  useEffect(() => {
+    onVisibleSpanChange?.(compact ? columnsPerPage : null);
+  }, [compact, columnsPerPage, onVisibleSpanChange]);
 
   // Max combined rows (events + tasks) across the visible days
   const maxContentRows = useMemo(() => {
@@ -262,243 +158,274 @@ export function CalendarWeekView({
     return max;
   }, [days, dayEventRows, tasksByDay, visibleStartIndex, visibleColumns]);
 
-  const hasAllDay = useMemo(() => {
-    return maxContentRows > 0;
-  }, [maxContentRows]);
+  // With a calendar to create in, the row stays for a click or a drag across days (#2038).
+  const hasAllDay = maxContentRows > 0 || !!onCreateAllDay || !!onCreateRange;
+  const allDaySelection = useMonthRangeSelect({
+    scrollRef: rootRef,
+    enabled: !!onCreateRange,
+    onCreateRange: (start, end) => onCreateRange?.(start, end),
+    onContextMenuDay: onContextMenuEmpty ? (e, day) => onContextMenuEmpty(e, day, undefined, true) : undefined,
+  });
+  const [focusedAllDayKey, setFocusedAllDayKey] = useState<string | null>(null);
 
   const DEFAULT_ALL_DAY_MAX_ROWS = 3;
   const [isAllDayExpanded, setIsAllDayExpanded] = useState(false);
   const isExpandable = maxContentRows > DEFAULT_ALL_DAY_MAX_ROWS;
   const visibleRows = isAllDayExpanded ? maxContentRows : Math.min(DEFAULT_ALL_DAY_MAX_ROWS, maxContentRows);
   const allDayHeight = Math.max(28, visibleRows * 24 + 4);
+  // The days in view. Tab stays in them: events of the weeks loaded on
+  // either side are out of the tab order, or Tab walked into them and
+  // scrolled the grid off its week.
+  const inViewKeys = useMemo(
+    () => new Set(days.slice(visibleStartIndex, visibleStartIndex + visibleColumns).map(dayKey)),
+    [days, visibleStartIndex, visibleColumns],
+  );
+  const isInView = useCallback((key: string) => inViewKeys.has(key), [inViewKeys]);
+  const spanInView = (startIndex: number, span: number) =>
+    startIndex < visibleStartIndex + visibleColumns && startIndex + span > visibleStartIndex;
 
-  // Navigation aligns the focused week (the focused day itself on mobile,
-  // where fewer columns fit) with the start of the viewport.
-  const scrollToFocus = useCallback(() => {
-    const root = rootRef.current;
-    if (!root) return;
-    const target = isMobile ? focus.date : startOfWeek(focus.date, { weekStartsOn: weekStart });
-    setScrollStart(root, "horizontal", indexOfDayOnOrAfter(days, target) * colWidth);
-  }, [focus.date, isMobile, weekStart, days, colWidth]);
-
-  useScrollWindow({
-    scrollRef: rootRef,
-    axis: "horizontal",
-    isLoading,
-    windowKey,
-    focusNonce: focus.nonce,
-    scrollToFocus,
-    onExtendStart,
-    onExtendEnd,
-    startSentinelRef,
-    endSentinelRef,
-    contentKey: days,
-    anchorSelector: "[data-day]",
+  const { slotProps, tabStopDayKey } = useTimeGridFocus({
+    rootRef,
+    headerRef,
+    gutterWidth,
+    days,
+    hours,
+    selectedDate,
+    onCreate: onCreateAtTime,
+    isInView,
   });
-
-  // Report the first column in view so the title and mini calendar follow,
-  // and settle on a column boundary once the scrolling has stopped. (CSS
-  // scroll snapping is not used: browsers re-snap on their own when columns
-  // are prepended, which would double the scroll correction.)
-  const visibleKeyRef = useRef<string | null>(null);
-  const scrollFrameRef = useRef<number | null>(null);
-  const snapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const handleStripScroll = useCallback(() => {
-    if (snapTimerRef.current !== null) clearTimeout(snapTimerRef.current);
-    snapTimerRef.current = setTimeout(() => {
-      snapTimerRef.current = null;
-      const root = rootRef.current;
-      if (!root || colWidth <= 0) return;
-      const start = getScrollStart(root, "horizontal");
-      const snapped = Math.round(start / colWidth) * colWidth;
-      if (Math.abs(snapped - start) > 1) scrollToStart(root, "horizontal", snapped);
-    }, 150);
-    if (scrollFrameRef.current !== null) return;
-    scrollFrameRef.current = requestAnimationFrame(() => {
-      scrollFrameRef.current = null;
-      const root = rootRef.current;
-      if (!root || colWidth <= 0) return;
-      const index = Math.max(0, Math.min(colCount - 1, Math.round(getScrollStart(root, "horizontal") / colWidth)));
-      const day = days[index];
-      if (!day) return;
-      const key = dayKey(day);
-      if (key === visibleKeyRef.current) return;
-      visibleKeyRef.current = key;
-      setVisibleDayKey(key);
-      onVisibleDateChange?.(day);
-    });
-  }, [colWidth, colCount, days, onVisibleDateChange]);
-  useEffect(() => () => {
-    if (snapTimerRef.current !== null) clearTimeout(snapTimerRef.current);
-    if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current);
-  }, []);
-
-  const [nowMinutes, setNowMinutes] = useState(() => {
-    const now = displayNow();
-    return now.getHours() * 60 + now.getMinutes();
-  });
-  useEffect(() => {
-    const interval = setInterval(() => {
-      const now = displayNow();
-      setNowMinutes(now.getHours() * 60 + now.getMinutes());
-    }, 60000);
-    return () => clearInterval(interval);
-  }, []);
-
-  const {
-    dragCreate, handleGridPointerDown, handleGridPointerMove, handleGridPointerUp,
-    resizeVisual, handleResizePointerDown, handleResizePointerMove, handleResizePointerUp,
-    quickCreate, handleSlotClick, handleSlotDoubleClick, handleQuickCreateSubmit, handleQuickCreateCancel,
-    dropTarget, handleColumnDragOver, handleColumnDragLeave, handleColumnDrop,
-  } = useTimeGridInteractions({
-    hourHeight: HOUR_HEIGHT,
-    gridStartMinutes: hours.startMinutes,
-    gridEndMinutes: hours.endMinutes,
-    calendars,
-    onCreateRange: onCreateAtTime,
-    errorMessages: {
-      resize: t("notifications.event_resize_error"),
-      move: t("notifications.event_move_error"),
-      created: t("notifications.event_created"),
-      error: t("notifications.event_error"),
-    },
-    isMobile,
-  });
-
-  const formatHour = (h: number): string => {
-    if (timeFormat === "12h") {
-      const d = new Date(2000, 0, 1, h);
-      return intlFormatter.dateTime(d, { hour: "numeric", minute: "2-digit", hour12: true });
-    }
-    return format(new Date(2000, 0, 1, h), "HH:mm");
-  };
 
   // Above every in-column overlay (events z-10, handles z-20, drag z-30) so
   // columns scrolled past the start do not show through the gutter.
   const gutterClass = cn("flex-shrink-0 sticky start-0 z-40 bg-background", isMobile ? "w-10" : "w-14");
+  return {
+    label: t("views.week"),
+    props, rootRef, headerRef, handleStripScroll, stripWidth, startSentinelRef, endSentinelRef,
+    days, colWidth, columnsStyle, gutterClass, hours, hourHeight, revealMinutes, eventsByDay, calendarMap,
+    slotProps, isInView, fitsPane, hasAllDay, allDaysWhenNarrow, columnsPerWeek, canCompact,
+    compact, tCal, canToggleHours, showAllHours, configuredHours, toggleAllHours, intlFormatter,
+    tabStopDayKey, tasksByDay, dayEventRows, maxContentRows, DEFAULT_ALL_DAY_MAX_ROWS,
+    isAllDayExpanded, inViewKeys, t, allDayHeight, isExpandable, setIsAllDayExpanded, paint,
+    allDaySegments, spanInView, allDaySelection, focusedAllDayKey, setFocusedAllDayKey,
+  };
+}
 
+type WeekGridLayout = ReturnType<typeof useWeekGrid>;
+
+export function CalendarWeekView(props: CalendarWeekViewProps) {
+  const layout = useWeekGrid(props);
   return (
-    <div
-      ref={rootRef}
-      className="flex min-h-0 min-w-0 flex-col flex-1 overflow-auto [overflow-anchor:none]"
-      onScroll={handleStripScroll}
-      role="grid"
-      aria-label={t("views.week")}
-    >
-      <div className="relative flex flex-col" style={{ width: stripWidth, minWidth: stripWidth }}>
-      <div ref={startSentinelRef} data-testid="week-start-sentinel" className="absolute inset-y-0 start-0 w-px pointer-events-none" />
-      <div ref={endSentinelRef} data-testid="week-end-sentinel" className="absolute inset-y-0 end-0 w-px pointer-events-none" />
-      <div className="sticky top-0 z-50 bg-background">
-      <div className="flex border-b border-border" role="row">
-        <div className={cn(gutterClass, "flex items-end justify-center pb-1")}>
-          {canToggleHours && (
-            <AllHoursToggle
-              showAllHours={showAllHours}
-              configured={configuredHours}
-              timeFormat={timeFormat}
-              onToggle={toggleAllHours}
-            />
-          )}
-        </div>
-        <div className="border-s border-border grid" style={columnsStyle}>
-          {days.map((day) => {
-            const todayCol = isDisplayToday(day);
-            const selected = isSameDay(day, selectedDate);
-            const fullLabel = intlFormatter.dateTime(day, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
-            return (
-              <div
-                key={day.toISOString()}
-                role="columnheader"
-                aria-label={fullLabel}
-                data-day={dayKey(day)}
-                className="flex flex-col items-center gap-0.5 pt-2 pb-1.5 border-e border-border last:border-e-0"
-              >
-                <div className={cn(
-                  "text-[11px] font-medium uppercase tracking-wide",
-                  todayCol ? "text-primary" : "text-muted-foreground",
-                )}>
-                  {intlFormatter.dateTime(day, { weekday: "short" })}
-                </div>
-                {/* The date opens that day in the day view. */}
-                <button
-                  type="button"
-                  onClick={() => (onOpenDay ?? onSelectDate)(day)}
-                  aria-label={fullLabel}
-                  aria-current={todayCol ? "date" : undefined}
-                  className={cn(
-                    "inline-flex items-center justify-center rounded-full transition-colors touch-manipulation",
-                    isMobile ? "w-8 h-8 text-base" : "w-10 h-10 text-xl",
-                    todayCol
-                      ? "bg-primary text-primary-foreground font-semibold hover:bg-primary/90"
-                      : selected
-                        ? "bg-accent text-accent-foreground font-medium"
-                        : "text-foreground hover:bg-muted",
-                  )}
-                >
-                  {format(day, "d")}
-                </button>
-                <PluginDayLabel surface="calendar-day-header" date={dayKey(day)} className="w-full px-1 text-center" />
-              </div>
-            );
-          })}
-        </div>
-      </div>
-      {hasAllDay && (
-        <div className="flex border-b border-border">
-          <div
-            className={cn(gutterClass, "text-[10px] text-muted-foreground p-1 text-end flex flex-col justify-between")}
-            style={{ height: allDayHeight }}
+    <TimeGrid view="week" label={layout.label} grid={props} layout={layout}>
+      <WeekDates layout={layout} />
+      {layout.hasAllDay && <WeekAllDayRow layout={layout} />}
+    </TimeGrid>
+  );
+}
+
+function WeekDates({ layout }: { layout: WeekGridLayout }) {
+  const {
+    days, allDaysWhenNarrow, columnsPerWeek, canCompact, compact, gutterClass, tCal,
+    canToggleHours, showAllHours, configuredHours, toggleAllHours, columnsStyle, intlFormatter,
+    tabStopDayKey,
+  } = layout;
+  const {
+    selectedDate, onSelectDate, onOpenDay, timeFormat = "24h", isMobile,
+  } = layout.props;
+  return (
+    <div className="flex border-b border-border" role="row">
+      <div role="gridcell" className={cn(gutterClass, "flex flex-col items-center justify-end gap-1 pb-1")}>
+        {canCompact ? (
+          <button
+            type="button"
+            data-week-days-toggle
+            onClick={() => useSettingsStore.getState().updateSetting("calendarNarrowWeekAllDays", !allDaysWhenNarrow)}
+            aria-pressed={!compact}
+            aria-label={tCal("week_all_days")}
+            title={tCal("week_all_days")}
+            className={cn("rounded-xs px-1 text-[0.625rem] font-medium hover:bg-muted hover:text-foreground", compact ? "text-muted-foreground" : "bg-muted text-foreground")}
           >
-            <span>{t("events.all_day")}</span>
-            {isExpandable && (
+            {tCal("week_days_short", { count: columnsPerWeek })}
+          </button>
+        ) : null}
+        {canToggleHours && (
+          <AllHoursToggle
+            showAllHours={showAllHours}
+            configured={configuredHours}
+            timeFormat={timeFormat}
+            onToggle={toggleAllHours}
+          />
+        )}
+      </div>
+      <div className="border-s border-border grid" style={columnsStyle}>
+        {days.map((day) => {
+          const todayCol = isDisplayToday(day);
+          const selected = isSameDay(day, selectedDate);
+          const fullLabel = intlFormatter.dateTime(day, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
+          return (
+            <div
+              key={day.toISOString()}
+              role="columnheader"
+              aria-label={fullLabel}
+              data-day={dayKey(day)}
+              className="flex flex-col items-center gap-0.5 pt-2 pb-1.5 border-e border-border last:border-e-0"
+            >
+              <div className={cn(
+                "text-[0.6875rem] font-medium first-letter:uppercase",
+                todayCol ? "text-primary" : "text-muted-foreground",
+              )}>
+                {intlFormatter.dateTime(day, { weekday: "short" })}
+              </div>
+              {/* The date opens that day in the day view. */}
               <button
                 type="button"
-                aria-label="all-day-expand"
-                aria-expanded={isAllDayExpanded}
-                onClick={() => setIsAllDayExpanded((prev) => !prev)}
-                className="self-end mt-auto text-[10px] text-muted-foreground hover:text-foreground flex items-center gap-0.5 rounded px-1 py-0.5 hover:bg-muted transition-colors cursor-pointer"
-                title={isAllDayExpanded ? t("events.show_less") : t("events.show_more")}
-              >
-                {isAllDayExpanded ? (
-                  <span>▲</span>
-                ) : (
-                  <>
-                    <span>+{maxContentRows - DEFAULT_ALL_DAY_MAX_ROWS}</span>
-                    <span>▼</span>
-                  </>
+                onClick={() => (onOpenDay ?? onSelectDate)(day)}
+                // One date in the tab order, not every loaded day's.
+                tabIndex={dayKey(day) === tabStopDayKey ? 0 : -1}
+                aria-label={fullLabel}
+                aria-current={todayCol ? "date" : undefined}
+                className={cn(
+                  "inline-flex items-center justify-center rounded-full transition-colors touch-manipulation",
+                  isMobile ? "w-8 h-8 text-base" : "w-10 h-10 text-xl",
+                  todayCol
+                    ? "bg-primary text-primary-foreground font-semibold hover:bg-primary/90"
+                    : selected
+                      ? "bg-accent text-accent-foreground font-medium"
+                      : "text-foreground hover:bg-muted",
                 )}
+              >
+                {format(day, "d")}
               </button>
-            )}
-          </div>
-          <div
-            data-testid="all-day-grid"
-            className="relative grid border-s border-border overflow-hidden"
-            style={{ ...columnsStyle, height: allDayHeight }}
-          >
-            {days.map((day) => (
-              <div
-                key={format(day, "yyyy-MM-dd")}
-                className="bg-background min-h-[28px] border-e border-border last:border-e-0"
-                onContextMenu={onContextMenuEmpty ? (e) => onContextMenuEmpty(e, day, undefined, true) : undefined}
-              />
-            ))}
+              <PluginDayLabel surface="calendar-day-header" date={dayKey(day)} className="w-full px-1 text-center" />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
-            <div className="absolute inset-0 pointer-events-none">
-              {allDaySegments.map((segment) => {
+function WeekAllDayRow({ layout }: { layout: WeekGridLayout }) {
+  const {
+    days, tasksByDay, dayEventRows, maxContentRows, DEFAULT_ALL_DAY_MAX_ROWS, isAllDayExpanded,
+    inViewKeys, t, gutterClass, columnsStyle, allDayHeight, isExpandable, setIsAllDayExpanded,
+    paint, allDaySegments, calendarMap, spanInView, allDaySelection, focusedAllDayKey, setFocusedAllDayKey,
+    tabStopDayKey, isInView, rootRef, intlFormatter,
+  } = layout;
+  const {
+    calendars, onSelectEvent, onHoverEvent, onHoverLeave, onContextMenuEvent, onContextMenuEmpty,
+    onReplyEvent, onCreateAllDay, onCreateRange, pendingPreview, onToggleTaskComplete, onSelectTask,
+    currentUserEmails, selectedEventId,
+  } = layout.props;
+  const allDayHighlight = allDaySelection.selection ?? (pendingPreview?.allDay ? pendingPreview : null);
+  const allDayTabStop = focusedAllDayKey && isInView(focusedAllDayKey) ? focusedAllDayKey : tabStopDayKey;
+  const slotDateLabel = (day: Date) => intlFormatter.dateTime(day, { weekday: "long", month: "long", day: "numeric" });
+  // Enter creates the picked days, or the one in focus; Shift+arrows widen the pick (#2038).
+  const handleAllDayKeyDown = (e: React.KeyboardEvent<HTMLElement>, day: Date, index: number) => {
+    if (e.target !== e.currentTarget || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === "Escape" && allDaySelection.clearKeyboard()) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (!allDaySelection.commitKeyboard()) onCreateAllDay?.(day);
+    }
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const rtl = getComputedStyle(e.currentTarget).direction === "rtl";
+    const next = days[index + ((e.key === "ArrowRight") !== rtl ? 1 : -1)];
+    if (!e.shiftKey) allDaySelection.clearKeyboard();
+    if (!next) return;
+    if (e.shiftKey) allDaySelection.extendTo(day, next);
+    rootRef.current?.querySelector<HTMLElement>(`[data-all-day="${dayKey(next)}"]`)?.focus();
+  };
+  return (
+    <div className="flex border-b border-border" role="row">
+      <div
+        role="rowheader"
+        className={cn(gutterClass, "text-[0.625rem] text-muted-foreground p-1 text-end flex flex-col justify-between")}
+        style={{ height: allDayHeight }}
+      >
+        {/* A long single word ("Ganztägig") must stay inside the narrow gutter of a phone. */}
+        <span className="hyphens-auto [overflow-wrap:anywhere]">{t("events.all_day")}</span>
+        {isExpandable && (
+          <button
+            type="button"
+            aria-label={isAllDayExpanded ? t("events.show_less") : t("events.show_more")}
+            aria-expanded={isAllDayExpanded}
+            onClick={() => setIsAllDayExpanded((prev) => !prev)}
+            className="self-end mt-auto text-[0.625rem] text-muted-foreground hover:text-foreground flex items-center gap-0.5 rounded px-1 py-0.5 hover:bg-muted transition-colors cursor-pointer"
+            title={isAllDayExpanded ? t("events.show_less") : t("events.show_more")}
+          >
+            {isAllDayExpanded ? (
+              <ChevronUp className="w-3 h-3" aria-hidden="true" />
+            ) : (
+              <>
+                <span>+{maxContentRows - DEFAULT_ALL_DAY_MAX_ROWS}</span>
+                <ChevronDown className="w-3 h-3" aria-hidden="true" />
+              </>
+            )}
+          </button>
+        )}
+      </div>
+      <div
+        data-testid="all-day-grid"
+        data-all-day-row
+        {...allDaySelection.pointerHandlers}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) allDaySelection.clearKeyboard();
+        }}
+        className="relative grid border-s border-border overflow-hidden select-none"
+        style={{ ...columnsStyle, height: allDayHeight }}
+      >
+        {days.map((day, dayIndex) => {
+          const key = format(day, "yyyy-MM-dd");
+          const dayTasks = tasksByDay.get(key) || [];
+          const baseRow = dayEventRows[dayIndex];
+          const picked = isInMonthRange(day, allDayHighlight);
+          const showPreview = pendingPreview?.allDay && isSameDay(pendingPreview.start, day);
+          const previewColor = showPreview
+            ? paint(calendars.find((c) => c.id === pendingPreview!.calendarId)?.color || "#3b82f6")
+            : "";
+          return (
+            <div
+              key={key}
+              role="gridcell"
+              data-all-day={key}
+              aria-label={slotDateLabel(day)}
+              aria-selected={onCreateRange ? picked : undefined}
+              tabIndex={onCreateAllDay || onCreateRange ? (key === allDayTabStop ? 0 : -1) : undefined}
+              onFocus={(e) => { if (e.target === e.currentTarget) setFocusedAllDayKey(key); }}
+              onKeyDown={(e) => handleAllDayKeyDown(e, day, dayIndex)}
+              className={cn(
+                "relative min-h-[28px] border-e border-border last:border-e-0 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary",
+                onCreateAllDay && "cursor-pointer hover:bg-muted/30",
+                picked ? "bg-primary/15 hover:bg-primary/15" : "bg-background",
+              )}
+              onClick={onCreateAllDay ? () => {
+                if (!allDaySelection.wasDragging.current) onCreateAllDay(day);
+              } : undefined}
+              onContextMenu={onContextMenuEmpty ? (e) => onContextMenuEmpty(e, day, undefined, true) : undefined}
+            >
+              {/* Events starting on this day, drawn across the days they span. */}
+              {allDaySegments.filter((segment) => segment.startIndex === dayIndex).map((segment) => {
                 const calId = getPrimaryCalendarId(segment.event);
                 return (
                   <div
                     key={`${segment.event.id}-${segment.startIndex}-${segment.row}`}
-                    className="absolute px-0.5 pointer-events-auto"
+                    className="absolute z-10 px-0.5"
                     style={{
-                      left: `calc(${(segment.startIndex / colCount) * 100}% + 1px)`,
-                      width: `calc(${(segment.span / colCount) * 100}% - 2px)`,
+                      insetInlineStart: 1,
+                      width: `calc(${segment.span * 100}% + ${segment.span - 2}px)`,
                       top: segment.row * 24 + 2,
                       height: 20,
                     }}
+                    onClick={(e) => e.stopPropagation()}
+                    onContextMenu={(e) => e.stopPropagation()}
                   >
                     <EventCard
                       event={segment.event}
+                      isSelected={segment.event.id === selectedEventId}
                       calendar={calId ? calendarMap.get(calId) : undefined}
                       variant="span"
                       continuesBefore={segment.continuesBefore}
@@ -507,270 +434,50 @@ export function CalendarWeekView({
                       onMouseEnter={(rect) => onHoverEvent?.(segment.event, rect)}
                       onMouseLeave={onHoverLeave}
                       onContextMenu={onContextMenuEvent}
+                      onReply={onReplyEvent}
                       currentUserEmails={currentUserEmails}
+                      tabbable={spanInView(segment.startIndex, segment.span)}
                     />
                   </div>
                 );
               })}
-            </div>
 
-            {/* Task chips in all-day area, stacked under events of their day (#1107, #1270) */}
-            <div className="absolute inset-0 pointer-events-none">
-              {days.map((day, dayIndex) => {
-                const key = format(day, "yyyy-MM-dd");
-                const dayTasks = tasksByDay.get(key) || [];
-                const baseRow = dayEventRows[dayIndex];
-                return dayTasks.map((task, taskIndex) => (
-                  <div
-                    key={`task-${task.id}`}
-                    className="absolute px-0.5 pointer-events-auto"
-                    style={{
-                      left: `calc(${(dayIndex / colCount) * 100}% + 1px)`,
-                      width: `calc(${(1 / colCount) * 100}% - 2px)`,
-                      top: (baseRow + taskIndex) * 24 + 2,
-                      height: 20,
-                    }}
-                  >
-                    <CalendarTaskChip
-                      task={task}
-                      calendar={calendars.find(c => task.calendarIds[c.id])}
-                      onToggleComplete={onToggleTaskComplete}
-                      onSelect={onSelectTask}
-                    />
-                  </div>
-                ));
-              })}
-            </div>
-          </div>
-        </div>
-      )}
-
-
-      </div>
-
-      <div>
-        <div className="flex relative" style={{ height: gridHeight }}>
-          <div className={gutterClass}>
-            {visibleHours.map((h) => (
-              <div
-                key={h}
-                className="relative text-muted-foreground text-end pe-2"
-                style={{ height: HOUR_HEIGHT }}
-              >
-                {/* Midnight goes unlabelled; a later first hour is labelled
-                    inside its row, where the header cannot cover it. */}
-                {(h > firstHour || firstHour > 0) && (
-                  <span className={cn(
-                    "absolute right-2 leading-none",
-                    h > firstHour ? "top-0 -translate-y-1/2" : "top-1",
-                    isMobile ? "text-[9px]" : "text-[10px]",
-                  )}>
-                    {formatHour(h)}
-                  </span>
-                )}
-              </div>
-            ))}
-          </div>
-
-          <div className="border-s border-border relative grid" style={columnsStyle}>
-            {days.map((day) => {
-              const key = format(day, "yyyy-MM-dd");
-              const todayCol = isDisplayToday(day);
-              const dayLayout = layoutByDay.get(key);
-              const layouted = dayLayout?.layouts ?? [];
-
-              return (
+              {showPreview && (
                 <div
-                  key={key}
-                  className="relative border-e border-border last:border-e-0"
-                  role="row"
-                  aria-label={intlFormatter.dateTime(day, { weekday: "long", month: "long", day: "numeric" })}
-                  onPointerDown={(e) => handleGridPointerDown(e, key, day)}
-                  onPointerMove={handleGridPointerMove}
-                  onPointerUp={handleGridPointerUp}
-                  onDragOver={(e) => handleColumnDragOver(e, key)}
-                  onDragLeave={handleColumnDragLeave}
-                  onDrop={(e) => handleColumnDrop(e, day)}
+                  data-pending-preview
+                  className="absolute z-10 px-0.5 pointer-events-none"
+                  style={{ insetInlineStart: 1, width: "calc(100% - 2px)", top: baseRow * 24 + 2, height: 20 }}
                 >
-                  {visibleHours.map((h) => (
-                    <div
-                      key={h}
-                      role="gridcell"
-                      aria-label={`${intlFormatter.dateTime(day, { weekday: "short" })} ${formatHour(h)}`}
-                      onClick={() => handleSlotClick(day, h)}
-                      onDoubleClick={() => handleSlotDoubleClick(day, h)}
-                      onContextMenu={onContextMenuEmpty ? (e) => onContextMenuEmpty(e, day, h, false) : undefined}
-                      className="border-b border-border/50 hover:bg-muted/30 cursor-pointer transition-colors"
-                      style={{ height: HOUR_HEIGHT }}
-                    />
-                  ))}
-
-                  {dayLayout && dayLayout.before > 0 && (
-                    <HiddenEventsIndicator
-                      count={dayLayout.before}
-                      direction="before"
-                      onReveal={() => revealMinutes(dayLayout.firstBeforeMinutes ?? 0)}
-                    />
-                  )}
-                  {dayLayout && dayLayout.after > 0 && (
-                    <HiddenEventsIndicator
-                      count={dayLayout.after}
-                      direction="after"
-                      onReveal={() => revealMinutes(dayLayout.firstAfterMinutes ?? hours.endMinutes)}
-                    />
-                  )}
-
-                  {layouted.map(({ event: ev, column, totalColumns, startMinutes, endMinutes }) => {
-                    const durMin = Math.max(15, endMinutes - startMinutes);
-                    const clip = clipToDisplayHours(startMinutes, endMinutes, hours);
-                    const baseHeight = Math.max(20, (Math.max(15, clip.endMinutes - clip.startMinutes) / 60) * HOUR_HEIGHT);
-                    // Short events at the bottom edge stay inside the grid.
-                    const baseTop = Math.max(0, Math.min(
-                      ((clip.startMinutes - hours.startMinutes) / 60) * HOUR_HEIGHT,
-                      gridHeight - baseHeight,
-                    ));
-                    const isResizing = resizeVisual?.eventId === ev.id;
-                    const top = isResizing ? resizeVisual!.topPx : baseTop;
-                    const height = isResizing ? resizeVisual!.heightPx : baseHeight;
-                    const calId = getPrimaryCalendarId(ev);
-                    const leftPct = (column / totalColumns) * 100;
-                    const widthPct = (1 / totalColumns) * 100;
-
-                    return (
-                      <div
-                        key={ev.id}
-                        className="absolute z-10 group/event"
-                        data-calendar-event
-                        style={{ top, height, left: `${leftPct}%`, width: `${widthPct}%`, paddingLeft: 1, paddingRight: 1 }}
-                      >
-                        <EventCard
-                          event={ev}
-                          calendar={calId ? calendarMap.get(calId) : undefined}
-                          variant="block"
-                          onClick={(rect) => onSelectEvent(ev, rect)}
-                          onMouseEnter={(rect) => onHoverEvent?.(ev, rect)}
-                          onMouseLeave={onHoverLeave}
-                          onContextMenu={onContextMenuEvent}
-                          currentUserEmails={currentUserEmails}
-                          draggable
-                        />
-                        {/* An edge beyond the visible hours has nothing to grab. */}
-                        {!clip.clippedStart && (
-                        <div
-                          data-resize-handle
-                          className="absolute top-0 left-1 right-1 h-3 cursor-n-resize z-20 flex items-start justify-center opacity-0 group-hover/event:opacity-100 transition-opacity"
-                          aria-label={t("events.resize")}
-                          onPointerDown={(e) => handleResizePointerDown(ev.id, "top", startMinutes, durMin, e)}
-                          onPointerMove={handleResizePointerMove}
-                          onPointerUp={handleResizePointerUp}
-                        >
-                          <div className="w-8 h-1 rounded-full bg-foreground/30 mt-0.5" />
-                        </div>
-                        )}
-                        {!clip.clippedEnd && (
-                        <div
-                          data-resize-handle
-                          className="absolute bottom-0 left-1 right-1 h-3 cursor-s-resize z-20 flex items-end justify-center opacity-0 group-hover/event:opacity-100 transition-opacity"
-                          aria-label={t("events.resize")}
-                          onPointerDown={(e) => handleResizePointerDown(ev.id, "bottom", startMinutes, durMin, e)}
-                          onPointerMove={handleResizePointerMove}
-                          onPointerUp={handleResizePointerUp}
-                        >
-                          <div className="w-8 h-1 rounded-full bg-foreground/30 mb-0.5" />
-                        </div>
-                        )}
-                      </div>
-                    );
-                  })}
-
-                  {todayCol && nowMinutes >= hours.startMinutes && nowMinutes <= hours.endMinutes && (
-                    <div
-                      className="absolute left-0 right-0 z-20 pointer-events-none"
-                      style={{ top: ((nowMinutes - hours.startMinutes) / 60) * HOUR_HEIGHT }}
-                    >
-                      <div className="flex items-center -translate-y-1/2">
-                        <div className="w-3 h-3 rounded-full bg-destructive -ms-1.5 flex-shrink-0" />
-                        <div className="flex-1 h-0.5 bg-destructive" />
-                      </div>
-                    </div>
-                  )}
-
-                  {quickCreate?.dayKey === key && (
-                    <QuickEventInput
-                      top={quickCreate.top}
-                      onSubmit={handleQuickCreateSubmit}
-                      onCancel={handleQuickCreateCancel}
-                    />
-                  )}
-
-                  {dragCreate?.dayKey === key && (
-                    <div
-                      className="absolute left-1 right-1 z-30 rounded-md pointer-events-none bg-primary/15 border-2 border-primary/30 border-dashed"
-                      style={{
-                        top: ((dragCreate.startMinutes - hours.startMinutes) / 60) * HOUR_HEIGHT,
-                        height: ((dragCreate.endMinutes - dragCreate.startMinutes) / 60) * HOUR_HEIGHT,
-                      }}
-                    >
-                      <div className="text-[10px] font-medium text-primary px-1.5 py-0.5">
-                        {formatSnapTime(dragCreate.startMinutes, timeFormat)} – {formatSnapTime(dragCreate.endMinutes, timeFormat)}
-                      </div>
-                    </div>
-                  )}
-
-                  {dropTarget?.dayKey === key && (
-                    <div
-                      className="absolute left-0 right-0 z-30 pointer-events-none"
-                      style={{ top: ((dropTarget.minutes - hours.startMinutes) / 60) * HOUR_HEIGHT }}
-                    >
-                      <div className="flex items-center">
-                        <div className="w-2 h-2 rounded-full bg-primary -ms-1" />
-                        <div className="flex-1 h-0.5 bg-primary rounded-full" />
-                      </div>
-                      <div className="absolute -top-4 left-2 text-[10px] font-medium text-primary bg-background/90 px-1 rounded shadow-sm">
-                        {formatSnapTime(dropTarget.minutes, timeFormat)}
-                      </div>
-                    </div>
-                  )}
-
-                  {pendingPreview && !pendingPreview.allDay && isSameDay(pendingPreview.start, day) && (
-                    (() => {
-                      const startMin = pendingPreview.start.getHours() * 60 + pendingPreview.start.getMinutes();
-                      let endMin = pendingPreview.end.getHours() * 60 + pendingPreview.end.getMinutes();
-                      if (endMin <= startMin) endMin = 1440;
-                      const durationMin = Math.max(15, endMin - startMin);
-                      if (startMin + durationMin <= hours.startMinutes || startMin >= hours.endMinutes) return null;
-                      const clip = clipToDisplayHours(startMin, startMin + durationMin, hours);
-                      const cal = calendars.find(c => c.id === pendingPreview.calendarId);
-                      const color = cal?.color || "#3b82f6";
-                      // Drawn like a saved event, so the new event shows where
-                      // it will land while it is being created.
-                      return (
-                        <div
-                          data-pending-preview
-                          className="absolute left-0.5 right-0.5 z-30 rounded-xs pointer-events-none overflow-hidden px-1.5 py-0.5 text-xs shadow-md"
-                          style={{
-                            top: ((clip.startMinutes - hours.startMinutes) / 60) * HOUR_HEIGHT,
-                            height: Math.max(20, ((clip.endMinutes - clip.startMinutes) / 60) * HOUR_HEIGHT),
-                            backgroundColor: color,
-                            color: readableTextOn(color),
-                          }}
-                        >
-                          <div className="font-medium truncate">
-                            {pendingPreview.title}
-                          </div>
-                          <div className="text-[10.5px] opacity-85 truncate">
-                            {formatSnapTime(startMin, timeFormat)} – {formatSnapTime(startMin + durationMin, timeFormat)}
-                          </div>
-                        </div>
-                      );
-                    })()
-                  )}
+                  <div
+                    className="h-full rounded-xs px-1.5 text-xs leading-[1rem] font-medium truncate border-2 border-dashed"
+                    style={{ borderColor: previewColor, color: previewColor, backgroundColor: `${previewColor}10` }}
+                  >
+                    {pendingPreview!.title}
+                  </div>
                 </div>
-              );
-            })}
-          </div>
-        </div>
-      </div>
+              )}
+
+              {/* Task chips, stacked under the events of their day (#1107, #1270) */}
+              {dayTasks.map((task, taskIndex) => (
+                <div
+                  key={`task-${task.id}-${task.due ?? dayIndex}`}
+                  className="absolute z-10 px-0.5"
+                  style={{ insetInlineStart: 1, width: "calc(100% - 2px)", top: (baseRow + taskIndex) * 24 + 2, height: 20 }}
+                  onClick={(e) => e.stopPropagation()}
+                  onContextMenu={(e) => e.stopPropagation()}
+                >
+                  <CalendarTaskChip
+                    task={task}
+                    calendar={calendars.find(c => task.calendarIds[c.id])}
+                    onToggleComplete={onToggleTaskComplete}
+                    onSelect={onSelectTask}
+                    tabbable={inViewKeys.has(key)}
+                  />
+                </div>
+              ))}
+            </div>
+          );
+        })}
       </div>
     </div>
   );

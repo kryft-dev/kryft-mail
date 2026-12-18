@@ -36,7 +36,8 @@ describe('list requests', () => {
     await client.getSomeEmails(['m1']);
     await client.getEmails('inbox');
     expect(gets.length).toBeGreaterThanOrEqual(2);
-    for (const args of gets) {
+    // The drafts' conversations (#1798, #1950) are read with ids, thread ids and mailboxes only.
+    for (const args of gets.filter((g) => String(g.properties) !== 'id,threadId,mailboxIds')) {
       expect(args.properties).not.toContain('attachments');
       expect(args.properties).toContain('blobId');
       expect(args.properties).toContain('hasAttachment');
@@ -45,11 +46,13 @@ describe('list requests', () => {
 });
 
 describe('getEmailAttachments', () => {
-  it('asks only for attachment parts, in server-sized batches', async () => {
+  it('asks only for part lists, in server-sized batches', async () => {
     const { client, gets } = recordingClient(2);
     const found = await client.getEmailAttachments(['a', 'b', 'c'], 'owner');
     expect(gets.map(g => g.ids)).toEqual([['a', 'b'], ['c']]);
-    expect(gets[0]).toMatchObject({ accountId: 'owner', properties: ['id', 'attachments'] });
+    expect(gets[0]).toMatchObject({ accountId: 'owner', properties: ['id', 'attachments', 'textBody', 'htmlBody'] });
+    expect(gets[0].fetchTextBodyValues).toBeFalsy();
+    expect(gets[0].fetchHTMLBodyValues).toBeFalsy();
     expect(gets[0].bodyProperties).toEqual(expect.arrayContaining(['partId', 'blobId', 'name', 'type', 'cid', 'disposition']));
     expect(found.get('c')).toEqual([pdf('b-c')]);
   });
@@ -70,7 +73,7 @@ describe('requestListAttachments', () => {
       if (fail) throw new Error('boom');
       return new Map(ids.filter(id => id !== 'gone').map(id => [id, [pdf(id)]]));
     });
-    return { getEmailAttachments } satisfies ListAttachmentSource;
+    return { getEmailAttachments, hasClientFeature: () => true } satisfies ListAttachmentSource;
   }
 
   it('coalesces rows that mount together into one request', async () => {
@@ -110,6 +113,7 @@ describe('requestListAttachments', () => {
       getEmailAttachments: vi.fn(() => new Promise<Map<string, Attachment[]>>((resolve) => {
         release = () => resolve(new Map([['a', [pdf('a')]]]));
       })),
+      hasClientFeature: () => true,
     };
     const first = vi.fn(), second = vi.fn();
     requestListAttachments(source, undefined, 'a', first);
@@ -153,10 +157,13 @@ describe('requestListAttachments', () => {
     expect(source.getEmailAttachments).toHaveBeenCalledTimes(1);
   });
 
-  it('does nothing for a client without lazy attachments', () => {
+  it('does nothing for a client without lazy attachments (the demo)', async () => {
     const onLoad = vi.fn();
-    const cancel = requestListAttachments({}, undefined, 'a', onLoad);
+    const source = { getEmailAttachments: vi.fn(async () => new Map<string, Attachment[]>()), hasClientFeature: () => false };
+    const cancel = requestListAttachments(source, undefined, 'a', onLoad);
+    await vi.runAllTimersAsync();
     cancel();
+    expect(source.getEmailAttachments).not.toHaveBeenCalled();
     expect(onLoad).not.toHaveBeenCalled();
   });
 });

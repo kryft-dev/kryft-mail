@@ -1,23 +1,28 @@
 // Host side of api.templates, api.identities and api.vacation: the message
-// templates (kept in the browser and synced with the settings), the sender
-// identities and the out-of-office reply. Changes go through the same stores
+// templates (the active account's own: in the account on Stalwart 1.0, in the
+// browser and synced with the settings elsewhere), the sender
+// identities (changed, or reloaded from the server) and the out-of-office reply. Changes go through the same stores
 // and the same HTML sanitising as Settings, so what a plugin saves is held to
 // the rules a user's own edit is.
 
 import type {
-  IdentityView, TemplateInput, VacationInput, VacationView, TemplateView,
+  IdentityView, InstalledPlugin, TemplateInput, VacationInput, VacationView, TemplateView,
 } from '../plugin-types';
 import type { EmailAddress, Identity } from '../jmap/types';
-import { useTemplateStore } from '@/stores/template-store';
+import type { ApiMethods } from './api-method';
+import { personalTemplatesFor } from '@/lib/templates/personal-templates';
+import { usePolicyStore } from '@/stores/policy-store';
 import { updateIdentityWithHooks, useIdentityStore } from '@/stores/identity-store';
+import { useAuthStore } from '@/stores/auth-store';
 import { useVacationStore } from '@/stores/vacation-store';
 import { identityToView, templateToView, vacationToView } from '../plugin-projection';
-import { sanitizeEmailHtml, sanitizePluginBodyHtml, sanitizeSignatureHtml } from '../email-sanitization';
+import { sanitizePluginBodyHtml } from '../email-sanitization';
 import { htmlToPlainText } from '../html-to-text';
 import { isPeriodBoundary } from '../sieve/period';
 import {
-  addressOf, nameOf, readAddressList, readBoolean, readId, readObject, readString, sessionClient,
+  addressOf, nameOf, readAddressList, readBoolean, readId, readObject, readString, sessionClient, withinRate,
 } from './host-api-input';
+import { errorMessage } from '@/lib/error-message';
 
 // ─── Templates ────────────────────────────────────────────────
 
@@ -29,13 +34,27 @@ const MAX_TEMPLATE_SUBJECT = 998;
 const MAX_TEMPLATE_BODY = 100_000;
 const TEMPLATE_FIELDS = ['name', 'subject', 'body', 'isHTML', 'category'] as const;
 
+// The active account's own templates: kept in the account on Stalwart 1.0,
+// in the browser's list otherwise (lib/templates/personal-templates.ts).
+const personal = () => personalTemplatesFor();
+
+// The admin hid personal templates for the active account
+// (`personalTemplates`): plugins see none and can't make any either.
+const personalHidden = () => usePolicyStore.getState().policy.restrictions?.personalTemplates?.hidden === true;
+
+function refuseIfHidden(method: string): void {
+  if (personalHidden()) throw new Error(`${method}: the administrator turned personal templates off`);
+}
+
 export function doTemplatesList(): TemplateView[] {
-  return useTemplateStore.getState().templates.map(templateToView);
+  if (personalHidden()) return [];
+  return personal().templates().map(templateToView);
 }
 
 export function doTemplatesGet(id: unknown): TemplateView | null {
   const templateId = readId(id, 'templates.get');
-  const template = useTemplateStore.getState().templates.find((t) => t.id === templateId);
+  if (personalHidden()) return null;
+  const template = personal().templates().find((t) => t.id === templateId);
   return template ? templateToView(template) : null;
 }
 
@@ -59,13 +78,14 @@ export function doTemplatesCreate(input: unknown): TemplateView {
   const method = 'templates.create';
   const data = readObject(input, method, 'template', TEMPLATE_FIELDS) as TemplateInput & Record<string, unknown>;
   if (data.name === undefined) throw new Error(`${method}: name is required`);
-  const store = useTemplateStore.getState();
-  if (store.templates.length >= MAX_PLUGIN_TEMPLATES) {
+  refuseIfHidden(method);
+  const store = personal();
+  if (store.templates().length >= MAX_PLUGIN_TEMPLATES) {
     throw new Error(`${method}: there are already ${MAX_PLUGIN_TEMPLATES} templates`);
   }
   const isHTML = data.isHTML === undefined ? false : readBoolean(data.isHTML, method, 'isHTML');
   const fields = templateFields(method, data, isHTML);
-  const created = store.addTemplate({
+  const created = store.add({
     name: fields.name!,
     subject: fields.subject ?? '',
     body: fields.body ?? '',
@@ -81,23 +101,27 @@ export function doTemplatesUpdate(id: unknown, patch: unknown): TemplateView {
   const templateId = readId(id, method);
   const data = readObject(patch, method, 'patch', TEMPLATE_FIELDS);
   if (Object.keys(data).length === 0) throw new Error(`${method}: patch is empty`);
-  const existing = useTemplateStore.getState().templates.find((t) => t.id === templateId);
+  refuseIfHidden(method);
+  const store = personal();
+  const existing = store.templates().find((t) => t.id === templateId);
   if (!existing) throw new Error(`${method}: no template with id "${templateId}"`);
   const isHTML = data.isHTML === undefined ? !!existing.isHTML : readBoolean(data.isHTML, method, 'isHTML');
   const fields = templateFields(method, data, isHTML);
   // Turning an existing body into HTML must not let unsanitised text through.
   if (isHTML && !existing.isHTML && fields.body === undefined) fields.body = sanitizePluginBodyHtml(existing.body || '');
-  useTemplateStore.getState().updateTemplate(templateId, fields);
-  return templateToView(useTemplateStore.getState().templates.find((t) => t.id === templateId)!);
+  store.update(templateId, fields);
+  return templateToView(store.templates().find((t) => t.id === templateId)!);
 }
 
 export function doTemplatesDelete(id: unknown): void {
   const method = 'templates.delete';
   const templateId = readId(id, method);
-  if (!useTemplateStore.getState().templates.some((t) => t.id === templateId)) {
+  refuseIfHidden(method);
+  const store = personal();
+  if (!store.templates().some((t) => t.id === templateId)) {
     throw new Error(`${method}: no template with id "${templateId}"`);
   }
-  useTemplateStore.getState().deleteTemplate(templateId);
+  store.remove(templateId);
 }
 
 // ─── Identities ───────────────────────────────────────────────
@@ -138,7 +162,7 @@ export async function doIdentitiesUpdate(id: unknown, patch: unknown): Promise<I
   }
   if (data.htmlSignature !== undefined) {
     const html = data.htmlSignature === null ? '' : readString(data.htmlSignature, method, 'htmlSignature', MAX_HTML_SIGNATURE);
-    updates.htmlSignature = html.trim() ? sanitizeSignatureHtml(html) : null;
+    updates.htmlSignature = html.trim() ? sanitizePluginBodyHtml(html) : null;
   }
 
   // Through the store's hooked update, so onBeforeIdentityChange can stop a
@@ -147,6 +171,29 @@ export async function doIdentitiesUpdate(id: unknown, patch: unknown): Promise<I
   if (!done) return null;
   useIdentityStore.getState().updateIdentityLocal(identityId, updates as Partial<Identity>);
   return identityToView({ ...identity, ...updates } as Identity);
+}
+
+/** Identity reloads one plugin may ask for in a minute; each is a request to the mail server. */
+export const IDENTITY_REFRESHES_PER_MINUTE = 10;
+
+/**
+ * Reload the sender identities from the mail server, as opening Settings >
+ * Addresses does, for a plugin that just added an address to the account.
+ * Resolves to the identities as api.user.getIdentities() returns them, once
+ * the composer and Settings have them too.
+ */
+export async function doIdentitiesRefresh(plugin: InstalledPlugin): Promise<Identity[]> {
+  const method = 'identities.refresh';
+  sessionClient(method);
+  if (!withinRate('identities-refresh', plugin.id, IDENTITY_REFRESHES_PER_MINUTE)) {
+    throw new Error(`${method}: at most ${IDENTITY_REFRESHES_PER_MINUTE} reloads a minute`);
+  }
+  try {
+    await useAuthStore.getState().refreshIdentities({ throwOnError: true });
+  } catch (error) {
+    throw new Error(`${method}: ${errorMessage(error)}`, { cause: error });
+  }
+  return useIdentityStore.getState().identities;
 }
 
 // ─── Vacation ─────────────────────────────────────────────────
@@ -207,7 +254,7 @@ export async function doVacationSet(input: unknown): Promise<VacationView | null
   if (data.textBody !== undefined) updates.textBody = readString(data.textBody, method, 'textBody', MAX_VACATION_BODY);
   if (data.htmlBody !== undefined) {
     const html = data.htmlBody === null ? '' : readString(data.htmlBody, method, 'htmlBody', MAX_VACATION_BODY);
-    updates.htmlBody = html && htmlToPlainText(html).trim() ? sanitizeEmailHtml(html) : null;
+    updates.htmlBody = html && htmlToPlainText(html).trim() ? sanitizePluginBodyHtml(html) : null;
     if (updates.htmlBody && updates.textBody === undefined) {
       updates.textBody = htmlToPlainText(updates.htmlBody, { paragraphSpacing: true });
     }
@@ -225,3 +272,16 @@ export async function doVacationSet(input: unknown): Promise<VacationView | null
   if (outcome === false) return null;
   return vacationViewFromStore();
 }
+
+export const SETTINGS_METHODS: ApiMethods = {
+  // Message templates.
+  'templates.list': { permission: 'templates:read', run: () => doTemplatesList() },
+  'templates.get': { permission: 'templates:read', run: (_plugin, args) => doTemplatesGet(args[0]) },
+  'templates.create': { permission: 'templates:write', run: (_plugin, args) => doTemplatesCreate(args[0]) },
+  'templates.update': { permission: 'templates:write', run: (_plugin, args) => doTemplatesUpdate(args[0], args[1]) },
+  'templates.delete': { permission: 'templates:write', run: (_plugin, args) => { doTemplatesDelete(args[0]); } },
+  // Sender identities: name, reply-to and signatures, never the address.
+  'identities.update': { permission: 'identity:write', run: (_plugin, args) => doIdentitiesUpdate(args[0], args[1]) },
+  // Reload them from the server after a plugin added an address.
+  'identities.refresh': { permission: 'identity:read', run: (plugin) => doIdentitiesRefresh(plugin) },
+};

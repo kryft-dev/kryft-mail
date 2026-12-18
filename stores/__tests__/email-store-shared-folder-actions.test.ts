@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { useEmailStore, findArchiveMailbox } from '../email-store';
+import { useEmailStore } from '../email-store';
+import { findArchiveMailbox } from '@/stores/email/archive';
 import { useAuthStore } from '../auth-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import type { Email, Mailbox } from '@/lib/jmap/types';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
+import { makeClientDouble } from '@/lib/__tests__/helpers/client-double';
 
 // Regression coverage for batch actions performed while viewing a shared/group
 // mailbox DIRECTLY (the "Shared" sidebar section), not through the unified inbox.
@@ -57,7 +59,7 @@ function makeEmail(overrides: Partial<Email> = {}): Email {
 }
 
 function makeClient() {
-  return {
+  return makeClientDouble({
     markAsRead: vi.fn().mockResolvedValue(undefined),
     toggleStar: vi.fn().mockResolvedValue(undefined),
     moveEmail: vi.fn().mockResolvedValue(undefined),
@@ -66,9 +68,11 @@ function makeClient() {
     batchDeleteEmails: vi.fn().mockResolvedValue(undefined),
     batchMoveEmails: vi.fn().mockResolvedValue(undefined),
     batchArchiveEmails: vi.fn().mockResolvedValue(undefined),
+    markAsSpam: vi.fn().mockResolvedValue(undefined),
+    undoSpam: vi.fn().mockResolvedValue(undefined),
     getEmails: vi.fn().mockResolvedValue({ emails: [], hasMore: false, total: 0 }),
     getMailboxes: vi.fn().mockResolvedValue([]),
-  } as unknown as IJMAPClient;
+  }) as unknown as IJMAPClient;
 }
 
 describe('non-unified shared-folder batch action routing', () => {
@@ -123,7 +127,8 @@ describe('non-unified shared-folder batch action routing', () => {
   });
 
   it('batchDelete moves shared emails to the SHARED trash on the owner account', async () => {
-    await useEmailStore.getState().batchDelete(activeClient, false);
+    useSettingsStore.setState({ deleteAction: 'trash' } as never);
+    await useEmailStore.getState().batchDelete(activeClient);
 
     // Owner account + owner's trash id, reached via the active client — NOT the
     // user's own trash on their own account.
@@ -171,6 +176,27 @@ describe('non-unified shared-folder batch action routing', () => {
     );
   });
 
+  it('batchMarkAsSpam moves shared emails to junk on the owner account', async () => {
+    await useEmailStore.getState().batchMarkAsSpam(activeClient, ['e1', 'e2']);
+
+    expect((activeClient.markAsSpam as ReturnType<typeof vi.fn>).mock.calls).toEqual([['e1', 'owner-x', false], ['e2', 'owner-x', false]]);
+    expect(useEmailStore.getState().emails).toEqual([]);
+  });
+
+  it('batchMarkAsSpam rejects, instead of letting the caller report a move, when the viewed folder is unknown', async () => {
+    useEmailStore.setState({ selectedMailbox: 'owner-x:gone' });
+
+    await expect(useEmailStore.getState().batchMarkAsSpam(activeClient, ['e1'])).rejects.toThrow('Mailbox not found');
+    expect(activeClient.markAsSpam).not.toHaveBeenCalled();
+    expect(useEmailStore.getState().emails.map((e) => e.id)).toEqual(['e1', 'e2']);
+  });
+
+  it('batchUndoSpam puts shared emails back in the owner account Inbox', async () => {
+    await useEmailStore.getState().batchUndoSpam(activeClient, ['e1', 'e2']);
+
+    expect((activeClient.undoSpam as ReturnType<typeof vi.fn>).mock.calls).toEqual([['e1', 'x-inbox', 'owner-x'], ['e2', 'x-inbox', 'owner-x']]);
+  });
+
   it('single-email archive resolves the SHARED archive when a shared inbox is selected (#889)', async () => {
     // mail-app's handleArchive resolves its target with the same helper as
     // batchArchive; with the shared inbox selected it must pick the owner's
@@ -204,7 +230,8 @@ describe('non-unified shared-folder batch action routing', () => {
       selectedEmailKeys: new Set(['o1', 'o2']),
     });
 
-    await useEmailStore.getState().batchDelete(activeClient, false);
+    useSettingsStore.setState({ deleteAction: 'trash' } as never);
+    await useEmailStore.getState().batchDelete(activeClient);
 
     expect(activeClient.batchMoveEmails).toHaveBeenCalledWith(['o1', 'o2'], 'a-trash', undefined, false);
   });

@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildUnifiedAccountClients, invalidateUnifiedMailboxes, loadAccountMailboxes, useEmailStore } from '../email-store';
+import { useEmailStore } from '../email-store';
+import { buildUnifiedAccountClients, invalidateUnifiedMailboxes, loadAccountMailboxes } from '@/stores/email/account-clients';
 import { useAccountStore } from '../account-store';
 import { useAuthStore } from '../auth-store';
 import type { IJMAPClient } from '@/lib/jmap/client-interface';
 import type { Mailbox } from '@/lib/jmap/types';
+import { makeClientDouble } from '@/lib/__tests__/helpers/client-double';
 
 /**
  * The unified scope is rebuilt on every connection while a browser restores
@@ -17,19 +19,19 @@ const inbox = (id: string, unread: number): Mailbox =>
 
 function fakeClient(name: string, unread = 1) {
   let release: (() => void) | null = null;
-  const client = {
-    name,
-    gate: null as Promise<void> | null,
+  let gate: Promise<void> | null = null;
+  return Object.assign(makeClientDouble({
     getMailboxes: vi.fn(async () => {
-      if (client.gate) await client.gate;
+      if (gate) await gate;
       return [inbox(`${name}-inbox`, unread)];
     }),
     getAllMailboxes: vi.fn(async () => [inbox(`${name}-inbox`, unread)]),
     getAccountId: () => `jmap-${name}`,
-    hold() { client.gate = new Promise<void>((r) => { release = r; }); },
-    release() { release?.(); client.gate = null; },
-  };
-  return client;
+  }), {
+    name,
+    hold() { gate = new Promise<void>((r) => { release = r; }); },
+    release() { release?.(); gate = null; },
+  });
 }
 
 function connect(clients: Record<string, ReturnType<typeof fakeClient>>) {
@@ -41,7 +43,8 @@ function connect(clients: Record<string, ReturnType<typeof fakeClient>>) {
     })) as never,
   });
   const map = new Map(Object.entries(clients).map(([id, c]) => [id, c as unknown as IJMAPClient]));
-  useAuthStore.setState({ getAllConnectedClients: () => map } as never);
+  // As the auth store: both read the same map of connected clients.
+  useAuthStore.setState({ getAllConnectedClients: () => map, getClientForAccount: (id: string) => map.get(id) } as never);
 }
 
 describe('unified scope folder lists', () => {
@@ -117,6 +120,22 @@ describe('unified scope folder lists', () => {
     expect(b.getMailboxes).toHaveBeenCalledTimes(1);
     // Actions on b's mail resolve its folders by JMAP id.
     expect(useEmailStore.getState().accountMailboxes['jmap-b']?.[0].id).toBe('b-inbox');
+  });
+
+  it('keeps a login\'s shared mailboxes apart from its own folders (#1486)', async () => {
+    const b = fakeClient('b');
+    const shared = { ...inbox('g1-inbox', 2), isShared: true, accountId: 'g1', accountName: 'Support' } as Mailbox;
+    b.getAllMailboxes.mockResolvedValue([inbox('b-inbox', 1), shared]);
+    connect({ b });
+    useEmailStore.setState({ accountSharedMailboxes: {} });
+
+    await loadAccountMailboxes(b as unknown as IJMAPClient, 'b', { withShared: true });
+
+    const state = useEmailStore.getState();
+    expect(b.getAllMailboxes).toHaveBeenCalledTimes(1);
+    // Role lookups in b's own list must never land on the shared inbox.
+    expect(state.accountMailboxes.b.map((m) => m.id)).toEqual(['b-inbox']);
+    expect(state.accountSharedMailboxes.b.map((m) => m.id)).toEqual(['g1-inbox']);
   });
 
   it('retries a login whose fetch failed', async () => {

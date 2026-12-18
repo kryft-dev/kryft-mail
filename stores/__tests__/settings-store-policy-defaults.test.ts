@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const apiFetch = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/browser-navigation', () => ({ apiFetch }));
 
-import { useSettingsStore, migrateSettings } from '../settings-store';
+import { useSettingsStore } from '../settings-store';
+import { migrateSettings } from '../settings-migrations';
 import { usePolicyStore } from '../policy-store';
 import { DEFAULT_POLICY, type SettingsPolicy } from '@/lib/admin/types';
 
@@ -87,7 +88,84 @@ describe('admin policy defaults (#1248)', () => {
     expect('notASetting' in settings()).toBe(false);
     expect(settings().showSharedMailAccounts).toBe(true);
     expect(settings().emailsPerPage).toBe(50);
-    expect(settings().sendDelaySeconds).toBe(0);
+    expect(settings().sendDelaySeconds).toBe(5);
+  });
+
+  it('presets quoted text in replies to expanded, and refuses other values (#1800)', () => {
+    expect(settings().replyQuoteDisplay).toBe('collapsed');
+    loadPolicy({ defaults: { replyQuoteDisplay: 'open' } });
+    expect(settings().replyQuoteDisplay).toBe('collapsed');
+    loadPolicy({ defaults: { replyQuoteDisplay: 'expanded' } });
+    expect(settings().replyQuoteDisplay).toBe('expanded');
+    settings().updateSetting('replyQuoteDisplay', 'collapsed');
+    loadPolicy({ defaults: { replyQuoteDisplay: 'expanded' } });
+    expect(settings().replyQuoteDisplay).toBe('collapsed');
+  });
+
+  it('presets the hover actions, a list setting (#1564)', () => {
+    loadPolicy({ defaults: { hoverActions: ['delete', 'star', 'markRead', 'archive', 'tag', 'spam'] } });
+    expect(settings().hoverActions).toEqual(['delete', 'star', 'markRead', 'archive', 'tag', 'spam']);
+    expect(settings().explicitSettings).toEqual([]);
+  });
+
+  it('keeps hover actions the user chose over the preset', () => {
+    settings().updateSetting('hoverActions', ['delete']);
+    loadPolicy({ defaults: { hoverActions: ['delete', 'spam'] } });
+    expect(settings().hoverActions).toEqual(['delete']);
+  });
+
+  it('skips a hover action preset with an unknown or repeated action, and says so', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    loadPolicy({ defaults: { hoverActions: ['delete', 'launchRockets'] } });
+    expect(settings().hoverActions).toEqual(['delete', 'star', 'markRead', 'archive']);
+    loadPolicy({ defaults: { hoverActions: ['delete', 'delete'] } });
+    expect(settings().hoverActions).toEqual(['delete', 'star', 'markRead', 'archive']);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('defaults.hoverActions'));
+    warn.mockRestore();
+  });
+
+  it('puts the built-in hover actions back when the preset goes', () => {
+    loadPolicy({ defaults: { hoverActions: ['spam'] } });
+    expect(settings().hoverActions).toEqual(['spam']);
+    loadPolicy({ defaults: {} });
+    expect(settings().hoverActions).toEqual(['delete', 'star', 'markRead', 'archive']);
+  });
+
+  it('presets the attachment reminder words for a user who never changed them (#1672)', () => {
+    loadPolicy({ defaults: { attachmentReminderKeywords: ['anbei', 'In der Anlage ', 'beigefügt'] } });
+    expect(settings().attachmentReminderKeywords).toEqual(['anbei', 'in der anlage', 'beigefügt']);
+    expect(settings().explicitSettings).toEqual([]);
+  });
+
+  it('keeps attachment reminder words the user saved over the preset (#1672)', () => {
+    settings().updateSetting('attachmentReminderKeywords', ['anhang']);
+    loadPolicy({ defaults: { attachmentReminderKeywords: ['anbei', 'beigefügt'] } });
+    expect(settings().attachmentReminderKeywords).toEqual(['anhang']);
+  });
+
+  it('skips attachment reminder words that are repeated or too long, and says so (#1672)', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const builtIn = [...settings().attachmentReminderKeywords];
+    loadPolicy({ defaults: { attachmentReminderKeywords: ['anbei', 'Anbei'] } });
+    expect(settings().attachmentReminderKeywords).toEqual(builtIn);
+    loadPolicy({ defaults: { attachmentReminderKeywords: ['x'.repeat(41)] } });
+    expect(settings().attachmentReminderKeywords).toEqual(builtIn);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('defaults.attachmentReminderKeywords'));
+    warn.mockRestore();
+  });
+
+  it('presets the working days, a list of numbers (#1672)', () => {
+    loadPolicy({ defaults: { calendarWorkingDays: [0, 1, 2, 3, 4] } });
+    expect(settings().calendarWorkingDays).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it('skips working days that are no day of the week', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    loadPolicy({ defaults: { calendarWorkingDays: [1, 7] } });
+    expect(settings().calendarWorkingDays).toEqual([1, 2, 3, 4, 5]);
+    loadPolicy({ defaults: { calendarWorkingDays: [] } });
+    expect(settings().calendarWorkingDays).toEqual([1, 2, 3, 4, 5]);
+    warn.mockRestore();
   });
 
   it('respects the allowed values of a restriction', () => {
@@ -167,6 +245,17 @@ describe('admin policy defaults and the server copy (#1248)', () => {
     loadPolicy({ defaults: { showSharedMailAccounts: false } });
     expect(settings().showSharedMailAccounts).toBe(false);
   });
+
+  it('gives a list preset to an account without a server copy, and keeps a saved list (#1672)', async () => {
+    loadPolicy({ defaults: { attachmentReminderKeywords: ['anbei', 'beigefügt'] } });
+    await signIn('new@example.com');
+    expect(settings().attachmentReminderKeywords).toEqual(['anbei', 'beigefügt']);
+
+    useSettingsStore.getState().disableSync();
+    serverFiles['old@example.com'] = { attachmentReminderKeywords: ['anhang'], explicitSettings: ['attachmentReminderKeywords'] };
+    await signIn('old@example.com');
+    expect(settings().attachmentReminderKeywords).toEqual(['anhang']);
+  });
 });
 
 describe('settings stored before #1248', () => {
@@ -176,5 +265,64 @@ describe('settings stored before #1248', () => {
       7,
     );
     expect([...migrated.explicitSettings].sort()).toEqual(['density', 'showSharedMailAccounts']);
+  });
+});
+
+describe('accessibility settings and the admin policy', () => {
+  it('presets an accessibility option for users who never set it', () => {
+    loadPolicy({ defaults: { fontSize: 'x-large', contrast: 'more' } });
+    expect(settings().fontSize).toBe('x-large');
+    expect(settings().contrast).toBe('more');
+  });
+
+  it("treats a lock on text size as a default, so the user's own choice wins", () => {
+    settings().updateSetting('fontSize', 'huge');
+    loadPolicy({ restrictions: { fontSize: { locked: true, value: 'small' } } });
+    expect(settings().fontSize).toBe('huge');
+  });
+
+  it('still enforces a lock on single-key shortcuts', () => {
+    settings().updateSetting('singleKeyShortcuts', true);
+    loadPolicy({ restrictions: { singleKeyShortcuts: { locked: true, value: false } } });
+    expect(settings().singleKeyShortcuts).toBe(false);
+  });
+
+  it('applies a preset written for the old Animations switch', () => {
+    loadPolicy({ defaults: { animationsEnabled: false } });
+    expect(settings().reduceMotion).toBe('on');
+  });
+
+  it('ignores a preset value the page does not know', () => {
+    loadPolicy({ defaults: { fontSize: 'enormous' } });
+    expect(settings().fontSize).toBe('medium');
+    loadPolicy({ defaults: { density: 'future-density' } });
+    expect(settings().density).toBe('regular');
+  });
+
+  it('keeps toasts at least as long as the minimum an admin sets', () => {
+    loadPolicy({ restrictions: { toastDuration: { locked: true, value: 5, min: 20 } } });
+    expect(settings().toastDuration).toBe(5);
+    loadPolicy({ restrictions: { toastDuration: { locked: true, value: 0, min: 20 } } });
+    expect(settings().toastDuration).toBe(0);
+  });
+});
+
+describe('settings export', () => {
+  it('syncs always-light mail, toolbar labels and the accessibility options', () => {
+    settings().updateSetting('emailAlwaysLightMode', true);
+    settings().updateSetting('showToolbarLabels', false);
+    settings().updateSetting('appFont', 'atkinson');
+    const exported = JSON.parse(settings().exportSettings());
+    expect(exported.emailAlwaysLightMode).toBe(true);
+    expect(exported.showToolbarLabels).toBe(false);
+    expect(exported.appFont).toBe('atkinson');
+    expect(exported.reduceMotion).toBe('system');
+  });
+
+  it('keeps the current value when an import carries one the page does not know', () => {
+    settings().updateSetting('fontSize', 'large');
+    settings().importSettings(JSON.stringify({ fontSize: 'enormous', appFont: 'comic-sans' }));
+    expect(settings().fontSize).toBe('large');
+    expect(settings().appFont).toBe('default');
   });
 });

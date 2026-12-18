@@ -3,9 +3,7 @@ import { getActiveLocalAccountId, indexAccounts } from '@/lib/global-search/acco
 import type { ContactHit, SearchAccount, SearchProvider } from '@/lib/global-search/types';
 import type { AddressBook, ContactCard } from '@/lib/jmap/types';
 import { getContactDisplayName, getContactPrimaryEmail, useContactStore } from '@/stores/contact-store';
-
-/** Pro-shell store namespace: `${localAccountId}::${id}` (see contact-store). */
-const STORE_DELIMITER = '::';
+import { buildCrossAccountIdPrefix } from '@/lib/cross-account-ids';
 
 function contactFields(contact: ContactCard): string[] {
   const fields: string[] = [getContactDisplayName(contact)];
@@ -25,13 +23,13 @@ function contactFields(contact: ContactCard): string[] {
   return fields;
 }
 
-function bookName(contact: ContactCard, books: AddressBook[]): string {
+function bookOf(contact: ContactCard, books: AddressBook[]): AddressBook | undefined {
   const ids = Object.keys(contact.addressBookIds ?? {});
   for (const id of ids) {
     const book = books.find((b) => b.id === id || b.originalId === id);
-    if (book?.name) return book.name;
+    if (book?.name) return book;
   }
-  return '';
+  return undefined;
 }
 
 function toHit(
@@ -43,7 +41,8 @@ function toHit(
 ): ContactHit {
   const title = getContactDisplayName(contact) || getContactPrimaryEmail(contact) || contact.originalId || contact.id;
   const email = getContactPrimaryEmail(contact);
-  const book = bookName(contact, books);
+  const book = bookOf(contact, books);
+  const shownEmail = email && email !== title ? email : '';
   return {
     kind: 'contacts',
     serverUrl: account.serverUrl,
@@ -52,7 +51,8 @@ function toHit(
     id: contact.originalId ?? contact.id,
     accountLabel: account.label,
     title,
-    subtitle: [book, email && email !== title ? email : ''].filter(Boolean).join(' · '),
+    subtitle: [book?.name ?? '', shownEmail].filter(Boolean).join(' · '),
+    ...(book ? { collection: { kind: 'addressBook' as const, name: book.name, isShared: book.isShared, rest: shownEmail } } : {}),
     date: contact.updated ?? null,
     source,
     contact,
@@ -92,7 +92,7 @@ export const contactsProvider: SearchProvider = {
     const hits = found.slice(0, limit).map((contact) => toHit(
       { ...contact, localAccountId: account.localAccountId },
       account,
-      `${account.localAccountId}${STORE_DELIMITER}${contact.id}`,
+      `${buildCrossAccountIdPrefix(account.localAccountId)}${contact.id}`,
       'remote',
       addressBooks,
     ));

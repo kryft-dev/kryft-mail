@@ -3,20 +3,29 @@
 import { useState, useRef, useEffect } from 'react';
 import { useTranslations } from 'next-intl';
 import { useEmailStore } from '@/stores/email-store';
+import { useEscapeKey, useOutsidePress } from '@/hooks/use-dismiss';
 import { useAuthStore } from '@/stores/auth-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { usePolicyStore } from '@/stores/policy-store';
 import { toast } from '@/stores/toast-store';
-import { SettingsSection, SettingItem, Select } from './settings-section';
+import { SettingsSection, SettingItem, Select, ToggleSwitch } from './settings-section';
 import {
-  Plus, Pencil, Trash2, Check, X, FolderPlus, Folder,
+  Plus, Trash2, Check, X, FolderPlus, Folder,
   Inbox, Send, FileText, Trash, ShieldAlert, Archive,
   Star, Heart, Bookmark, Tag, Flag, Briefcase, Users,
   Bell, Zap, Globe, Lock, Eye, MessageSquare, Mail,
-  AlertTriangle, NotebookPen, CalendarClock, BellOff, CheckSquare, Square,
-  type AppIcon,
+  NotebookPen, CalendarClock, CheckSquare, Square,
+  MoreVertical, ListOrdered, EyeOff,
+  type AppIcon, AlarmSnooze, FilePen, LabelImportant, CursorText, Icons,
 } from '@/components/icons';
-import { cn, buildMailboxTree, flattenMailboxTree, type MailboxNode } from '@/lib/utils';
+import { IconButton } from '@/components/ui/icon-button';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { useConfirmDialog } from '@/hooks/use-confirm-dialog';
+import { ContextMenu, ContextMenuItem, ContextMenuSeparator, ContextMenuSubMenu } from '@/components/ui/context-menu';
+import { useContextMenu } from '@/hooks/use-context-menu';
+import { cn } from '@/lib/cn';
+import { buildMailboxTree, flattenMailboxTree, type MailboxNode } from '@/lib/mailbox-tree';
+import { jmapErrorType } from '@/lib/jmap/core/errors';
 import {
   flattenVisibleTree, removeSubtree, getProjection, getDropPlan,
   type FlatFolder,
@@ -33,6 +42,8 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { isFolderCountMode } from '@/lib/folder-counts';
+import { localizeMailboxName } from '@/lib/mailbox-label';
+import { canHideFolder } from '@/lib/folder-subscriptions';
 
 // Must match the per-level indentation used in the row styles below: dragging
 // a folder this many pixels right/left targets one nesting level deeper/higher.
@@ -45,16 +56,16 @@ const TOP_LEVEL = '__top__';
 
 const ROLE_ICONS: Record<string, AppIcon> = {
   inbox: Inbox,
-  drafts: FileText,
+  drafts: FilePen,
   sent: Send,
   trash: Trash,
   junk: ShieldAlert,
   archive: Archive,
   shared: Users,
-  important: AlertTriangle,
+  important: LabelImportant,
   memos: NotebookPen,
   scheduled: CalendarClock,
-  snoozed: BellOff,
+  snoozed: AlarmSnooze,
 };
 
 const ICON_CHOICES: { name: string; icon: AppIcon }[] = [
@@ -78,27 +89,19 @@ const ICON_CHOICES: { name: string; icon: AppIcon }[] = [
   { name: 'FileText', icon: FileText },
 ];
 
-function IconPicker({ currentIcon, onSelect, onClose }: {
+/**
+ * The small menu of folder icons a folder row opens. Not the searchable
+ * IconPicker of the sidebar apps: folders keep their own short set of names.
+ */
+function FolderIconMenu({ currentIcon, onSelect, onClose }: {
   currentIcon: string;
   onSelect: (iconName: string) => void;
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    const handleClick = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    document.addEventListener('mousedown', handleClick);
-    document.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('mousedown', handleClick);
-      document.removeEventListener('keydown', handleKey);
-    };
-  }, [onClose]);
+  useOutsidePress(true, [ref], onClose);
+  useEscapeKey(true, onClose);
 
   return (
     <div
@@ -144,7 +147,7 @@ function SortableFolderRow({ id, title, children }: { id: string; title: string;
         type="button"
         {...attributes}
         {...listeners}
-        className="flex items-center px-1 text-muted-foreground/40 hover:text-foreground cursor-grab active:cursor-grabbing touch-none rounded-md focus:outline-none focus:ring-2 focus:ring-ring flex-shrink-0"
+        className="flex items-center px-1 text-muted-foreground/40 hover:text-foreground cursor-grab active:cursor-grabbing touch-none rounded-md focus:outline-hidden flex-shrink-0"
         title={title}
         aria-label={title}
       >
@@ -157,16 +160,21 @@ function SortableFolderRow({ id, title, children }: { id: string; title: string;
 
 export function FolderSettings() {
   const t = useTranslations('settings.folders');
+  const tSidebar = useTranslations('sidebar');
+  // Folders with a role read as in the sidebar (Sent, Spam, Trash), never
+  // by the server's name ("Sent Items", "Junk Mail").
+  const folderName = (mb: { role?: string | null; name: string }): string =>
+    localizeMailboxName(mb.role, mb.name, (k) => tSidebar(`mailboxes.${k}`));
   const { client } = useAuthStore();
-  const { mailboxes, fetchMailboxes, createMailbox, renameMailbox, deleteMailbox, setMailboxRole, reorderMailboxes, moveMailbox, moveMailboxes } = useEmailStore();
+  const { mailboxes, fetchMailboxes, createMailbox, renameMailbox, deleteMailbox, setMailboxRole, setMailboxSubscribed, reorderMailboxes, moveMailbox, moveMailboxes } = useEmailStore();
 
   const sensors = useSensors(
     // Small activation distance so clicking the row's buttons still works.
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
-  const { folderIcons, setFolderIcon, folderCountModes, updateSetting } = useSettingsStore();
-  const { isFeatureEnabled } = usePolicyStore();
+  const { folderIcons, setFolderIcon, folderCountModes, hideUnsubscribedFolders, updateSetting } = useSettingsStore();
+  const { isFeatureEnabled, isSettingHidden, isSettingLocked } = usePolicyStore();
   const folderIconsAllowed = isFeatureEnabled('folderIconsEnabled');
 
   useEffect(() => {
@@ -180,7 +188,6 @@ export function FolderSettings() {
   const [newFolderName, setNewFolderName] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
-  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [iconPickerId, setIconPickerId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set());
@@ -200,10 +207,21 @@ export function FolderSettings() {
   const [moveTarget, setMoveTarget] = useState('');
   const [isMoving, setIsMoving] = useState(false);
 
+  // The row's actions: the ⋮ on the phone and right-click everywhere.
+  const { contextMenu, openContextMenu, openContextMenuFrom, closeContextMenu, menuRef } = useContextMenu<MailboxNode>();
+
   const ownMailboxes = mailboxes.filter(mb => !mb.isShared);
   const folderTree = buildMailboxTree(ownMailboxes);
 
   const visibleItems = flattenVisibleTree(folderTree, expandedFolders);
+  // Which action buttons any row has: a row without one keeps its slot
+  // empty, so the counter and the buttons line up from row to row.
+  const actionColumns = {
+    shown: hideUnsubscribedFolders && visibleItems.some((i) => canHideFolder(i.node)),
+    subfolder: visibleItems.some((i) => i.node.myRights?.mayCreateChild),
+    rename: visibleItems.some((i) => i.node.myRights?.mayRename),
+    remove: visibleItems.some((i) => i.node.myRights?.mayDelete && !i.node.role),
+  };
   // While dragging, the folder's subtree travels with it: hide it from the
   // list so it can't become its own drop target.
   const dragItems = activeDragId ? removeSubtree(visibleItems, activeDragId) : visibleItems;
@@ -295,15 +313,15 @@ export function FolderSettings() {
   };
   moveRoots.forEach(blockSubtree);
 
-  const getFolderPath = (mb: { parentId?: string; name: string }): string => {
-    const parts = [mb.name];
+  const getFolderPath = (mb: { parentId?: string; name: string; role?: string | null }): string => {
+    const parts = [folderName(mb)];
     const seen = new Set<string>();
     let parentId = mb.parentId;
     while (parentId && !seen.has(parentId)) {
       seen.add(parentId);
       const parent = ownMailboxes.find(p => p.id === parentId);
       if (!parent) break;
-      parts.unshift(parent.name);
+      parts.unshift(folderName(parent));
       parentId = parent.parentId;
     }
     return parts.join(' / ');
@@ -442,16 +460,24 @@ export function FolderSettings() {
     }
   };
 
-  const handleDelete = async (mailboxId: string) => {
+  const { dialogProps: confirmProps, confirm } = useConfirmDialog();
+
+  // Not reversible, so it asks first (R3).
+  const handleDelete = async (mailbox: { id: string; name: string }) => {
     if (!client) return;
+    const ok = await confirm({
+      title: t('delete_title'),
+      message: t('confirm_delete', { name: mailbox.name }),
+      confirmText: t('delete'),
+      variant: 'destructive',
+    });
+    if (!ok) return;
     setIsLoading(true);
     try {
-      if (!(await deleteMailbox(client, mailboxId))) return;
-      setDeletingId(null);
+      if (!(await deleteMailbox(client, mailbox.id))) return;
       toast.success(t('folder_deleted'));
     } catch (err: unknown) {
-      const jmapType = (err as Error & { jmapType?: string })?.jmapType;
-      switch (jmapType) {
+      switch (jmapErrorType(err)) {
         case 'mailboxHasChild':
           toast.error(t('error_delete_has_children'));
           break;
@@ -498,20 +524,22 @@ export function FolderSettings() {
 
   const renderCreateInline = (parentId: string | null, depth: number) => {
     if (!isCreating || creatingParentId !== parentId) return null;
-    const parentName = parentId ? ownMailboxes.find(m => m.id === parentId)?.name : null;
+    const parent = parentId ? ownMailboxes.find(m => m.id === parentId) : undefined;
+    const parentName = parent ? folderName(parent) : null;
     return (
       <div
-        className="flex items-center gap-2 mt-1 p-2.5 bg-muted/30 rounded-md border border-border"
-        style={{ marginLeft: depth * 16 }}
+        className="flex flex-wrap items-center gap-2 mt-1 p-2.5 bg-muted/30 rounded-md border border-border"
+        style={{ marginInlineStart: depth * 16 }}
       >
         <FolderPlus className="w-4 h-4 text-primary flex-shrink-0" />
-        <div className="flex-1 flex flex-col gap-1">
+        <div className="flex-1 basis-40 min-w-0 flex flex-col gap-1">
           {parentName && (
             <span className="text-xs text-muted-foreground">
               {t('subfolder_of', { name: parentName })}
             </span>
           )}
           <input
+            aria-label={parentId ? t('subfolder_name') : t('new_folder_name')}
             type="text"
             value={newFolderName}
             onChange={(e) => setNewFolderName(e.target.value)}
@@ -524,7 +552,7 @@ export function FolderSettings() {
               }
             }}
             placeholder={parentId ? t('subfolder_name') : t('new_folder_name')}
-            className="flex-1 px-2 py-1 text-sm rounded border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+            className="flex-1 min-w-0 px-2 py-1 text-sm rounded border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-hidden"
             autoFocus
             disabled={isLoading}
           />
@@ -563,9 +591,10 @@ export function FolderSettings() {
     if (editingId === mb.id) {
       return (
         <div key={mb.id}>
-        <div className="flex items-center gap-2 py-2 px-3" style={{ paddingLeft: 12 + depth * 16 }}>
+        <div className="flex items-center gap-2 py-2 px-3" style={{ paddingInlineStart: 12 + depth * 16 }}>
           <Icon className="w-4 h-4 text-muted-foreground flex-shrink-0" />
           <input
+            aria-label={t('new_folder_name')}
             type="text"
             value={editingName}
             onChange={(e) => setEditingName(e.target.value)}
@@ -573,7 +602,7 @@ export function FolderSettings() {
               if (e.key === 'Enter') handleRename(mb.id);
               if (e.key === 'Escape') cancelEdit();
             }}
-            className="flex-1 px-2 py-1 text-sm rounded border border-border bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+            className="flex-1 min-w-0 px-2 py-1 text-sm rounded border border-border bg-background text-foreground focus:outline-hidden"
             autoFocus
             disabled={isLoading}
           />
@@ -597,41 +626,20 @@ export function FolderSettings() {
       );
     }
 
-    if (deletingId === mb.id) {
-      return (
-        <div key={mb.id}>
-        <div className="flex items-center gap-3 py-2.5 px-3 bg-destructive/5 rounded-md border border-destructive/20" style={{ marginLeft: depth * 16 }}>
-          <Trash2 className="w-4 h-4 text-destructive flex-shrink-0" />
-          <p className="text-sm text-foreground flex-1">
-            {t('confirm_delete', { name: mb.name })}
-          </p>
-          <button
-            onClick={() => handleDelete(mb.id)}
-            disabled={isLoading}
-            className="px-3 py-1 text-xs font-medium bg-destructive text-destructive-foreground rounded-md hover:bg-destructive/90 disabled:opacity-50"
-          >
-            {t('delete')}
-          </button>
-          <button
-            onClick={() => setDeletingId(null)}
-            className="px-3 py-1 text-xs bg-muted text-foreground rounded-md hover:bg-accent"
-          >
-            {t('cancel')}
-          </button>
-        </div>
-        </div>
-      );
-    }
 
     return (
       <div key={mb.id}>
         <SortableFolderRow id={mb.id} title={t('reorder')}>
         <div
           className={cn(
-            "flex items-center justify-between py-2 px-3 rounded-md hover:bg-muted/50",
-            isSelected && "bg-muted",
+            "flex items-center justify-between gap-1 py-2 px-3 rounded-md hover:bg-muted/50",
+            isSelected && "bg-selection",
           )}
-          style={{ paddingLeft: 12 + depth * 16 }}
+          style={{ paddingInlineStart: 12 + depth * 16 }}
+          onContextMenu={(e) => {
+            if ((e.target as HTMLElement).closest('input, select')) return;
+            openContextMenu(e, mb);
+          }}
         >
           <div className="flex items-center gap-2.5 min-w-0">
             {mb.myRights?.mayRename ? (
@@ -639,13 +647,13 @@ export function FolderSettings() {
                 type="button"
                 role="checkbox"
                 aria-checked={isSelected}
-                aria-label={t('select_folder', { name: mb.name })}
+                aria-label={t('select_folder', { name: folderName(mb) })}
                 title={t('select_hint')}
                 // Keep Shift+click from selecting the page text in between.
                 onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}
                 onClick={(e) => handleSelectClick(mb.id, e)}
                 className={cn(
-                  "p-0.5 rounded flex-shrink-0 transition-colors hover:bg-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "p-0.5 rounded flex-shrink-0 transition-colors hover:bg-accent focus:outline-hidden",
                   isSelected ? "text-primary" : "text-muted-foreground",
                 )}
               >
@@ -659,17 +667,19 @@ export function FolderSettings() {
             )}
             {/* Expand/collapse toggle for folders with children */}
             {hasChildren ? (
-              <button
+              <IconButton
+                label={isExpanded ? t('collapse', { name: folderName(mb) }) : t('expand', { name: folderName(mb) })}
+                aria-expanded={isExpanded}
                 onClick={() => toggleExpanded(mb.id)}
-                className="p-0.5 text-muted-foreground hover:text-foreground rounded transition-colors flex-shrink-0"
+                className="h-5 w-5 text-muted-foreground flex-shrink-0"
               >
                 {isExpanded
                   ? <ChevronDown className="w-3.5 h-3.5" />
                   : <ChevronRight className="w-3.5 h-3.5" />
                 }
-              </button>
+              </IconButton>
             ) : (
-              <span className="w-4.5 flex-shrink-0" />
+              <span className="w-5 flex-shrink-0" />
             )}
             <div className="relative flex-shrink-0">
               {folderIconsAllowed ? (
@@ -697,7 +707,7 @@ export function FolderSettings() {
                 </span>
               )}
               {folderIconsAllowed && iconPickerId === mb.id && (
-                <IconPicker
+                <FolderIconMenu
                   currentIcon={getIconName(mb)}
                   onSelect={(iconName) => {
                     setFolderIcon(mb.id, iconName);
@@ -707,61 +717,78 @@ export function FolderSettings() {
                 />
               )}
             </div>
-            <span className="text-sm text-foreground truncate">{mb.name}</span>
-            {mb.role && (
-              <span className="text-xs px-1.5 py-0.5 rounded-full bg-primary/10 text-primary font-medium flex-shrink-0">
-                {t(`role_${mb.role}`)}
-              </span>
-            )}
+            <span
+              className={cn("text-sm truncate", canToggleShown(mb) && mb.isSubscribed === false ? "text-muted-foreground" : "text-foreground")}
+              title={folderName(mb)}
+              dir="auto"
+            >
+              {folderName(mb)}
+            </span>
             {mb.unreadEmails > 0 && (
               <span className="text-xs tabular-nums px-1.5 py-0.5 rounded-full bg-primary text-primary-foreground font-medium flex-shrink-0">
                 {mb.unreadEmails}
               </span>
             )}
           </div>
-          <div className="flex items-center gap-0.5">
+          {/* Phone: the counter and the row actions don't fit next to the
+              name, so they sit behind a ⋮ (right-click opens it too). */}
+          <IconButton
+            label={t('actions', { name: folderName(mb) })}
+            className="sm:hidden flex-shrink-0 text-muted-foreground"
+            onClick={(e) => openContextMenuFrom(e.currentTarget, mb, 'end')}
+          >
+            <MoreVertical />
+          </IconButton>
+          <div className="hidden sm:flex items-center gap-0.5 flex-shrink-0">
             <Select
               value={folderCountModes?.[mb.id] ?? ''}
-              onChange={(value) => {
-                const { [mb.id]: _, ...rest } = folderCountModes ?? {};
-                updateSetting('folderCountModes', isFolderCountMode(value) ? { ...rest, [mb.id]: value } : rest);
-              }}
-              ariaLabel={t('count_mode', { name: mb.name })}
-              className="px-1.5 py-0.5 text-xs max-w-[9rem]"
-              options={[
-                { value: '', label: t('count_mode_default') },
-                { value: 'unread', label: t('count_mode_unread') },
-                { value: 'all', label: t('count_mode_all') },
-                { value: 'none', label: t('count_mode_none') },
-              ]}
+              onChange={(value) => setCountMode(mb.id, value)}
+              ariaLabel={t('count_mode', { name: folderName(mb) })}
+              className="px-1.5 py-0.5 text-xs max-w-[9rem] pointer-coarse:max-w-[12rem]"
+              options={countModeOptions}
             />
+            {canToggleShown(mb) && (
+              <IconButton
+                label={mb.isSubscribed === false
+                  ? t('show_folder_named', { name: folderName(mb) })
+                  : t('hide_folder_named', { name: folderName(mb) })}
+                onClick={() => toggleShown(mb)}
+                className="text-muted-foreground"
+              >
+                {mb.isSubscribed === false ? <EyeOff /> : <Eye />}
+              </IconButton>
+            )}
+            {!canToggleShown(mb) && actionColumns.shown && <span aria-hidden className="w-8 flex-shrink-0" />}
             {mb.myRights?.mayCreateChild && (
-              <button
+              <IconButton
+                label={t('create_subfolder')}
                 onClick={() => startCreateSubfolder(mb.id)}
-                className="p-1.5 text-muted-foreground hover:text-foreground hover:bg-accent rounded-md transition-colors"
-                title={t('create_subfolder')}
+                className="text-muted-foreground"
               >
-                <FolderPlus className="w-3.5 h-3.5" />
-              </button>
+                <FolderPlus />
+              </IconButton>
             )}
+            {!mb.myRights?.mayCreateChild && actionColumns.subfolder && <span aria-hidden className="w-8 flex-shrink-0" />}
             {mb.myRights?.mayRename && (
-              <button
+              <IconButton
+                label={t('rename')}
                 onClick={() => startEdit(mb)}
-                className="p-1.5 text-muted-foreground hover:text-foreground hover:bg-accent rounded-md transition-colors"
-                title={t('rename')}
+                className="text-muted-foreground"
               >
-                <Pencil className="w-3.5 h-3.5" />
-              </button>
+                <CursorText />
+              </IconButton>
             )}
+            {!mb.myRights?.mayRename && actionColumns.rename && <span aria-hidden className="w-8 flex-shrink-0" />}
             {mb.myRights?.mayDelete && !mb.role && (
-              <button
-                onClick={() => setDeletingId(mb.id)}
-                className="p-1.5 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-md transition-colors"
-                title={t('delete')}
+              <IconButton
+                label={t('delete')}
+                onClick={() => void handleDelete(mb)}
+                className="text-muted-foreground hover:text-destructive hover:bg-destructive/10"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+                <Trash2 />
+              </IconButton>
             )}
+            {!(mb.myRights?.mayDelete && !mb.role) && actionColumns.remove && <span aria-hidden className="w-8 flex-shrink-0" />}
           </div>
         </div>
         </SortableFolderRow>
@@ -771,10 +798,90 @@ export function FolderSettings() {
     );
   };
 
+  const countModeOptions = [
+    { value: '', label: t('count_mode_default') },
+    { value: 'unread', label: t('count_mode_unread') },
+    { value: 'all', label: t('count_mode_all') },
+    { value: 'none', label: t('count_mode_none') },
+  ];
+
+  const setCountMode = (id: string, value: string) => {
+    const { [id]: _, ...rest } = folderCountModes ?? {};
+    updateSetting('folderCountModes', isFolderCountMode(value) ? { ...rest, [id]: value } : rest);
+  };
+
+  // Show or hide a folder in the sidebar: its subscription on the server, so
+  // other apps that list only subscribed folders follow (#1398).
+  const canToggleShown = (mb: MailboxNode) => hideUnsubscribedFolders && canHideFolder(mb);
+  const toggleShown = (mb: MailboxNode) => {
+    if (!client) return;
+    setMailboxSubscribed(client, mb.id, mb.isSubscribed === false).catch(() => {
+      toast.error(t('error_subscription'));
+    });
+  };
+
+  const renderRowMenu = () => {
+    const mb = contextMenu.data;
+    if (!mb) return null;
+    const current = folderCountModes?.[mb.id] ?? '';
+    const run = (fn: () => void) => () => { closeContextMenu(); fn(); };
+    const canDelete = mb.myRights?.mayDelete && !mb.role;
+    return (
+      <ContextMenu ref={menuRef} isOpen={contextMenu.isOpen} position={contextMenu.position} onClose={closeContextMenu}>
+        {mb.myRights?.mayCreateChild && (
+          <ContextMenuItem icon={FolderPlus} label={t('create_subfolder')} onClick={run(() => startCreateSubfolder(mb.id))} />
+        )}
+        {mb.myRights?.mayRename && (
+          <ContextMenuItem icon={CursorText} label={t('rename')} onClick={run(() => startEdit(mb))} />
+        )}
+        {folderIconsAllowed && (
+          <ContextMenuItem icon={Icons} label={t('change_icon')} onClick={run(() => setIconPickerId(mb.id))} />
+        )}
+        <ContextMenuSubMenu icon={ListOrdered} label={t('counter')}>
+          {countModeOptions.map((option) => (
+            <ContextMenuItem
+              key={option.value}
+              icon={current === option.value ? Check : undefined}
+              label={option.label}
+              onClick={run(() => setCountMode(mb.id, option.value))}
+            />
+          ))}
+        </ContextMenuSubMenu>
+        {canToggleShown(mb) && (
+          <ContextMenuItem
+            icon={mb.isSubscribed === false ? Eye : EyeOff}
+            label={mb.isSubscribed === false ? t('show_folder') : t('hide_folder')}
+            onClick={run(() => toggleShown(mb))}
+          />
+        )}
+        {canDelete && (
+          <>
+            <ContextMenuSeparator />
+            <ContextMenuItem icon={Trash2} label={t('delete')} destructive onClick={run(() => void handleDelete(mb))} />
+          </>
+        )}
+      </ContextMenu>
+    );
+  };
+
   return (
     <div className="space-y-8">
+      {renderRowMenu()}
+      <ConfirmDialog {...confirmProps} />
       {/* Folder List - primary section */}
       <SettingsSection id="folders" title={t('folder_list')} description={t('folder_list_description')}>
+        {!isSettingHidden('hideUnsubscribedFolders') && (
+          <SettingItem
+            label={t('hide_unsubscribed.label')}
+            description={t('hide_unsubscribed.description')}
+            locked={isSettingLocked('hideUnsubscribedFolders')}
+          >
+            <ToggleSwitch
+              checked={hideUnsubscribedFolders}
+              onChange={(v) => updateSetting('hideUnsubscribedFolders', v)}
+            />
+          </SettingItem>
+        )}
         {selectedCount > 0 && (
           <div className="sticky top-0 z-20 flex flex-wrap items-center gap-2 p-2.5 rounded-md border border-border bg-background">
             <span className="text-sm text-foreground me-auto">
@@ -854,11 +961,11 @@ export function FolderSettings() {
           const orderedMailboxes = flattenMailboxTree(folderTree);
           // Disambiguate duplicate folder names by appending parent path
           const nameCounts = new Map<string, number>();
-          orderedMailboxes.forEach(mb => nameCounts.set(mb.name, (nameCounts.get(mb.name) || 0) + 1));
+          orderedMailboxes.forEach(mb => nameCounts.set(folderName(mb), (nameCounts.get(folderName(mb)) || 0) + 1));
           const getParentPath = (mb: { parentId?: string; name: string }) => {
             if (!mb.parentId) return '';
             const parent = ownMailboxes.find(p => p.id === mb.parentId);
-            return parent ? `${parent.name}/` : '';
+            return parent ? `${folderName(parent)}/` : '';
           };
 
           return (
@@ -870,9 +977,9 @@ export function FolderSettings() {
                   { value: '', label: t('role_none') },
                   ...orderedMailboxes.map(mb => ({
                     value: mb.id,
-                    label: (nameCounts.get(mb.name) || 0) > 1
-                      ? `${getParentPath(mb)}${mb.name} (${mb.id.slice(-6)})`
-                      : mb.name,
+                    label: (nameCounts.get(folderName(mb)) || 0) > 1
+                      ? `${getParentPath(mb)}${folderName(mb)} (${mb.id.slice(-6)})`
+                      : folderName(mb),
                   })),
                 ]}
               />

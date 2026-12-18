@@ -5,37 +5,35 @@ import { useTranslations } from 'next-intl';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useEffectiveMailLayout } from '@/hooks/use-effective-mail-layout';
 import { useMediaQuery } from '@/hooks/use-media-query';
-import type { ArchiveMode, HoverAction, SwipeAction } from '@/stores/settings-store';
-import { ALL_HOVER_ACTIONS } from '@/stores/settings-store';
+import type { ArchiveMode, HoverAction, MvInboxType, SwipeAction } from '@/stores/settings-state';
+import { ALL_HOVER_ACTIONS } from '@/stores/settings-state';
 import { useAuthStore } from '@/stores/auth-store';
 import { useEmailStore } from '@/stores/email-store';
-import { useFaviconRefreshStore } from '@/stores/favicon-refresh-store';
-import { toast } from '@/stores/toast-store';
-import { cn } from '@/lib/utils';
-import { IS_LITE } from '@/lib/lite';
-import { SettingsSection, SettingItem, Select, ToggleSwitch } from './settings-section';
+import { cn } from '@/lib/cn';
+import { SettingsSection, SettingItem, Select, ToggleSwitch, RadioGroup } from './settings-section';
 import { MessageListOrderSettings } from './message-list-order-settings';
-import { Button } from '@/components/ui/button';
-import { AlertTriangle, FolderSync, Loader2, RefreshCw } from '@/components/icons';
+import { PrivacyLinkRow } from './privacy-settings';
+import { AlertTriangle, Check, Loader2, Archive } from '@/components/icons';
 import { usePolicyStore } from '@/stores/policy-store';
 import { allowEmailMove, createMailboxWithHooks, emitEmailMove } from '@/lib/plugin-mail-hooks';
 import type { Mailbox } from '@/lib/jmap/types';
+import type { SearchDefaultScope } from '@/lib/search-default-scope';
+import { UNREAD_SECTION_SIZES, unreadSectionSize } from '@/lib/unread-first';
 
 /**
- * The Message list page: what the list shows, who the senders look like,
- * what one hover or swipe does, and what Delete and Archive mean. These
- * rows used to be spread over Reading, Layout and Appearance.
+ * The Message list page: what the list shows, what one hover or swipe does,
+ * and what Delete and Archive mean. These rows used to be spread over
+ * Reading, Layout and Appearance. Sender pictures from the web are on
+ * Privacy, with a link here.
  */
 export function MessageListSettings() {
   const t = useTranslations('settings.email_behavior');
   const tPage = useTranslations('settings.message_list');
   const tAppearance = useTranslations('settings.appearance');
-  const tAdvanced = useTranslations('settings.advanced');
   const [isReorganizing, setIsReorganizing] = useState(false);
   const [reorganizeResult, setReorganizeResult] = useState<string | null>(null);
   const { isSettingLocked, isSettingHidden, isFeatureEnabled } = usePolicyStore();
   const archiveActionEnabled = isFeatureEnabled('archiveActionEnabled');
-  const refreshFavicons = useFaviconRefreshStore((s) => s.refresh);
   // Swipes exist on touch screens only; a mouse user never sees these rows.
   const touchDevice = useMediaQuery('(pointer: coarse)');
   // With the Archive action off, a stored 'archive' swipe does nothing (the row
@@ -57,9 +55,13 @@ export function MessageListSettings() {
     swipeRightAction,
     swipeLeftAction,
     clearSearchOnFolderChange,
+    searchDefaultScope,
     showPreview,
     showVerificationCodes,
+    showAttachmentChips,
+    showTagChips,
     disableThreading,
+    groupListByDate,
     emailsPerPage,
     archiveMode,
     hoverActions,
@@ -68,9 +70,9 @@ export function MessageListSettings() {
     listColumns,
     mailLayout,
     interfaceLayout,
+    mvInboxType,
+    mvUnreadSectionSize,
     tintListRowsByTag,
-    senderFavicons,
-    showAvatarsInJunk,
     updateSetting,
   } = useSettingsStore();
 
@@ -157,6 +159,19 @@ export function MessageListSettings() {
           />
         </SettingItem>
 
+        {!isSettingHidden('groupListByDate') && (
+        <SettingItem
+          label={t('group_by_date.label')}
+          description={t('group_by_date.description')}
+          locked={isSettingLocked('groupListByDate')}
+        >
+          <ToggleSwitch
+            checked={groupListByDate}
+            onChange={(checked) => updateSetting('groupListByDate', checked)}
+          />
+        </SettingItem>
+        )}
+
         {!isSettingHidden('showPreview') && (
         <SettingItem
           label={t('show_preview.label')}
@@ -177,6 +192,40 @@ export function MessageListSettings() {
         </SettingItem>
         )}
 
+        {/* Gmail's inbox types; "Unread first" puts the newest unread mail in a section above the rest. */}
+        {mountainView && (
+        <SettingItem label={t('inbox_type.label')} description={t('inbox_type.description')}>
+          <Select
+            value={mvInboxType}
+            onChange={(value) => {
+              updateSetting('mvInboxType', value as MvInboxType);
+              const client = useAuthStore.getState().client;
+              const store = useEmailStore.getState();
+              if (client && store.selectedMailbox) void store.fetchEmails(client, store.selectedMailbox, { background: true });
+            }}
+            options={[
+              { value: 'default', label: t('inbox_type.default') },
+              { value: 'unread-first', label: t('inbox_type.unread_first') },
+            ]}
+          />
+        </SettingItem>
+        )}
+
+        {mountainView && mvInboxType === 'unread-first' && (
+        <SettingItem label={t('unread_section_size.label')} description={t('unread_section_size.description')}>
+          <Select
+            value={String(unreadSectionSize(mvUnreadSectionSize))}
+            onChange={(value) => {
+              updateSetting('mvUnreadSectionSize', Number(value));
+              const client = useAuthStore.getState().client;
+              const store = useEmailStore.getState();
+              if (client && store.selectedMailbox) void store.fetchEmails(client, store.selectedMailbox, { background: true });
+            }}
+            options={UNREAD_SECTION_SIZES.map((size) => ({ value: String(size), label: t(`unread_section_size.${size}`) }))}
+          />
+        </SettingItem>
+        )}
+
         <MessageListOrderSettings />
 
         <SettingItem label={tAppearance('tint_list_rows.label')} description={tAppearance('tint_list_rows.description')}>
@@ -192,33 +241,34 @@ export function MessageListSettings() {
             onChange={(checked) => updateSetting('showVerificationCodes', checked)}
           />
         </SettingItem>
-      </SettingsSection>
 
-      {/* Sender favicons come from the /api/favicon proxy, absent in the static Lite build (components/ui/avatar.tsx). */}
-      <SettingsSection id="senders" title={tPage('sections.senders')}>
-        {!IS_LITE && (
-          <SettingItem label={tAdvanced('sender_favicons.label')} description={tAdvanced('sender_favicons.description')}>
-            <ToggleSwitch checked={senderFavicons} onChange={(checked) => updateSetting('senderFavicons', checked)} />
-          </SettingItem>
-        )}
-
-        {!IS_LITE && senderFavicons && (
-          <SettingItem nested label={tAdvanced('sender_favicons.refresh_label')} description={tAdvanced('sender_favicons.refresh_description')}>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => { refreshFavicons(); toast.success(tAdvanced('sender_favicons.refresh_done')); }}
-              className="text-xs h-7"
-            >
-              <RefreshCw className="w-3.5 h-3.5 me-1" />
-              {tAdvanced('sender_favicons.refresh_button')}
-            </Button>
-          </SettingItem>
-        )}
-
-        <SettingItem label={tAdvanced('show_avatars_in_junk.label')} description={tAdvanced('show_avatars_in_junk.description')} advanced>
-          <ToggleSwitch checked={showAvatarsInJunk} onChange={(checked) => updateSetting('showAvatarsInJunk', checked)} />
+        {!isSettingHidden('showAttachmentChips') && (
+        <SettingItem
+          label={t('show_attachment_chips.label')}
+          description={t('show_attachment_chips.description')}
+          locked={isSettingLocked('showAttachmentChips')}
+        >
+          <ToggleSwitch
+            checked={showAttachmentChips}
+            onChange={(checked) => updateSetting('showAttachmentChips', checked)}
+          />
         </SettingItem>
+        )}
+
+        {!isSettingHidden('showTagChips') && (
+        <SettingItem
+          label={t('show_tag_chips.label')}
+          description={t('show_tag_chips.description')}
+          locked={isSettingLocked('showTagChips')}
+        >
+          <ToggleSwitch
+            checked={showTagChips}
+            onChange={(checked) => updateSetting('showTagChips', checked)}
+          />
+        </SettingItem>
+        )}
+
+        <PrivacyLinkRow topic="senders" />
       </SettingsSection>
 
       {(isFeatureEnabled('hoverActionsConfigEnabled') || touchDevice) && (
@@ -242,48 +292,50 @@ export function MessageListSettings() {
                       : [...hoverActions, action.id];
                     updateSetting('hoverActions', newActions);
                   }}
-                  className={segment(isEnabled)}
+                  aria-pressed={isEnabled}
+                  // Several can be on, so a check mark rather than the solid
+                  // fill of a pick-one choice.
+                  className={cn(
+                    'inline-flex items-center gap-1 px-3 py-1.5 text-xs rounded-md transition-colors duration-150',
+                    isEnabled ? 'bg-accent text-accent-foreground font-medium' : 'bg-muted hover:bg-accent text-muted-foreground',
+                  )}
                 >
+                  {isEnabled && <Check className="w-3.5 h-3.5" />}
                   {t(`hover_actions.${action.labelKey}`)}
                 </button>
               );
             })}
           </div>
+        </div>
+        )}
 
-          <div className="pt-2 space-y-2">
-            <label className="text-xs font-medium text-foreground">{t('hover_actions.mode_label')}</label>
-            <div className="flex gap-2">
-              {(['inline', 'floating'] as const).map((mode) => (
+        {/* Where the buttons sit: a row like the others, its control on the right. */}
+        {isFeatureEnabled('hoverActionsConfigEnabled') && (
+          <SettingItem label={t('hover_actions.mode_label')}>
+            <RadioGroup
+              value={hoverActionsMode}
+              onChange={(mode) => updateSetting('hoverActionsMode', mode as 'inline' | 'floating')}
+              options={(['inline', 'floating'] as const).map((mode) => ({ value: mode, label: t(`hover_actions.mode_${mode}`) }))}
+            />
+          </SettingItem>
+        )}
+
+        {isFeatureEnabled('hoverActionsConfigEnabled') && hoverActionsMode === 'floating' && (
+          <SettingItem nested label={t('hover_actions.corner_label')}>
+            <div className="grid grid-cols-2 gap-1.5 w-48">
+              {(['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const).map((corner) => (
                 <button
-                  key={mode}
+                  key={corner}
                   type="button"
-                  onClick={() => updateSetting('hoverActionsMode', mode)}
-                  className={segment(hoverActionsMode === mode)}
+                  aria-pressed={hoverActionsCorner === corner}
+                  onClick={() => updateSetting('hoverActionsCorner', corner)}
+                  className={cn(segment(hoverActionsCorner === corner), 'px-2 text-center')}
                 >
-                  {t(`hover_actions.mode_${mode}`)}
+                  {t(`hover_actions.corner_${corner}`)}
                 </button>
               ))}
             </div>
-          </div>
-
-          {hoverActionsMode === 'floating' && (
-            <div className="pt-1 space-y-2">
-              <label className="text-xs font-medium text-foreground">{t('hover_actions.corner_label')}</label>
-              <div className="grid grid-cols-2 gap-2 w-48">
-                {(['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const).map((corner) => (
-                  <button
-                    key={corner}
-                    type="button"
-                    onClick={() => updateSetting('hoverActionsCorner', corner)}
-                    className={cn(segment(hoverActionsCorner === corner), 'px-2 text-center')}
-                  >
-                    {t(`hover_actions.corner_${corner}`)}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
+          </SettingItem>
         )}
 
         {touchDevice && (
@@ -353,7 +405,7 @@ export function MessageListSettings() {
                   {isReorganizing ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
                   ) : (
-                    <FolderSync className="w-4 h-4" />
+                    <Archive className="w-4 h-4" />
                   )}
                   <span>{t('archive_mode.reorganize')}</span>
                 </button>
@@ -392,6 +444,19 @@ export function MessageListSettings() {
               { value: '25', label: t('emails_per_page.25') },
               { value: '50', label: t('emails_per_page.50') },
               { value: '100', label: t('emails_per_page.100') },
+            ]}
+          />
+        </SettingItem>
+        )}
+
+        {!isSettingHidden('searchDefaultScope') && (
+        <SettingItem label={t('search_default_scope.label')} description={t('search_default_scope.description')} locked={isSettingLocked('searchDefaultScope')} advanced>
+          <Select
+            value={searchDefaultScope}
+            onChange={(value) => updateSetting('searchDefaultScope', value as SearchDefaultScope)}
+            options={[
+              { value: 'all', label: t('search_default_scope.all') },
+              { value: 'folder', label: t('search_default_scope.folder') },
             ]}
           />
         </SettingItem>
